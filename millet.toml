@@ -1,0 +1,6 @@
+version = 1
+[workspace]
+root = "mlhttp.mlb"
+[diagnostics]
+5043.severity = "ignore"
+3007.severity = "ignore"

@@ -1,0 +1,6 @@
+$(SML_LIB)/basis/basis.mlb
+../lib/github.com/DarinM223/unit-test/lib.mlb
+../lib/github.com/DarinM223/extended-basis/extensions.mlb
+../lib/github.com/DarinM223/generic/lib-all.mlb
+../mlhttp.mlb
+tests.sml
