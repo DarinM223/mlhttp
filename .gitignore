@@ -2,3 +2,4 @@ mlhttp
 .cm/
 lib/
 tests/tests
+*.basis

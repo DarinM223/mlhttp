@@ -1,4 +1,13 @@
 structure Span = struct type t = {offset: int, len: int} end
+
+signature LIMITS =
+sig
+  val maxContentLength: int
+  val maxHeaderSize: int
+  val maxHeaders: int
+  val maxChunkSize: int
+end
+
 structure BufferUtils =
 struct
   fun findRegisteredNurse (buf: Word8Array.array) (pos: int) (len: int) =
@@ -18,7 +27,69 @@ struct
       if !found then !p else ~1
     end
 end
-structure Parser = struct datatype status = Complete | Partial end
+
+structure Parser =
+struct
+  datatype status = Complete | Partial | Malformed
+  exception Error of status
+
+  fun atEnd buffer pos = pos >= Word8Array.length buffer
+  fun remaining buffer pos = Word8Array.length buffer - pos
+
+  fun guard condition status =
+    if condition then () else raise (Error status)
+
+  fun peekByte buffer pos : Word8.word =
+    ( guard (not (atEnd buffer pos)) Partial
+    ; Unsafe.Word8Array.sub (buffer, pos)
+    )
+  fun peekChar buffer pos =
+    Byte.byteToChar (peekByte buffer pos)
+
+  fun eatChar expected buffer pos =
+    let
+      val ch = peekChar buffer pos
+      val () = guard (ch = expected) Malformed
+    in
+      pos + 1
+    end
+  fun eatString expected buffer pos =
+    let
+      val len = String.size expected
+      val () = guard (remaining buffer pos >= len) Partial
+      val i = ref 0
+    in
+      while !i < len do
+        ( guard
+            (Unsafe.CharVector.sub (expected, !i)
+             = Byte.byteToChar (Unsafe.Word8Array.sub (buffer, pos + !i)))
+            Malformed
+        ; i := !i + 1
+        );
+      pos + len
+    end
+
+  fun takeWhile f buffer pos =
+    let
+      val p = ref pos
+    in
+      while
+        not (atEnd buffer (!p)) andalso f (Unsafe.Word8Array.sub (buffer, !p))
+      do p := !p + 1;
+      ({offset = pos, len = !p - pos}, !p)
+    end
+  fun skipWhile f buffer pos =
+    let
+      val p = ref pos
+    in
+      while
+        not (atEnd buffer (!p)) andalso f (Unsafe.Word8Array.sub (buffer, !p))
+      do p := !p + 1;
+      !p
+    end
+
+(*#showBasis "main_63.basis"*)
+end
 
 structure Reader =
 struct
@@ -38,3 +109,5 @@ struct
       ()
     end
 end
+
+(*#showBasis "main_42.basis"*)
