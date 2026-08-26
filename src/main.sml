@@ -1,4 +1,41 @@
-structure Span = struct type t = {offset: int, len: int} end
+structure Span =
+struct
+  type t = {offset: int, len: int}
+  fun toSlice buffer ({offset, len}: t) =
+    Word8ArraySlice.slice (buffer, offset, SOME len)
+  fun equal buffer (span1: t) (span2: t) =
+    #len span1 = #len span2
+    andalso
+    (#offset span1 = #offset span2
+     orelse
+     let
+       val i = ref 0
+       val eq = ref true
+     in
+       while !eq andalso !i < #len span1 do
+         if
+           Unsafe.Word8Array.sub (buffer, #offset span1 + !i)
+           = Unsafe.Word8Array.sub (buffer, #offset span2 + !i)
+         then i := !i + 1
+         else eq := false;
+       !eq
+     end)
+  fun equalString buffer (span: t) str =
+    #len span = String.size str
+    andalso
+    let
+      val i = ref 0
+      val eq = ref true
+    in
+      while !eq andalso !i < #len span do
+        if
+          Unsafe.Word8Array.sub (buffer, #offset span + !i)
+          = Byte.charToByte (Unsafe.CharVector.sub (str, !i))
+        then i := !i + 1
+        else eq := false;
+      !eq
+    end
+end
 
 signature LIMITS =
 sig
@@ -28,9 +65,32 @@ struct
     end
 end
 
+structure Method =
+struct
+  datatype t =
+    GET
+  | HEAD
+  | POST
+  | PUT
+  | DELETE
+  | CONNECT
+  | OPTIONS
+  | TRACE
+  | PATCH
+end
+
+structure Version = struct datatype t = HTTP_1_0 | HTTP_1_1 end
+
 structure Parser =
 struct
-  datatype status = Complete | Partial | Malformed
+  type pos = int
+
+  datatype status =
+    Complete
+  | Partial
+  | Malformed
+  | InvalidMethod
+  | InvalidTarget
   exception Error of status
 
   fun atEnd buffer pos = pos >= Word8Array.length buffer
@@ -68,6 +128,10 @@ struct
         );
       pos + len
     end
+  fun eatCtrlf buffer pos =
+    let val pos = eatChar #"\r" buffer pos
+    in eatChar #"\n" buffer pos
+    end
 
   fun takeWhile f buffer pos =
     let
@@ -88,6 +152,64 @@ struct
       !p
     end
 
+  fun httpVersion buffer pos : Version.t * pos =
+    let
+      val pos = eatString "HTTP/1." buffer pos
+      val ch = peekChar buffer pos
+    in
+      if ch = #"0" then (Version.HTTP_1_0, pos)
+      else if ch = #"1" then (Version.HTTP_1_1, pos)
+      else raise (Error Malformed)
+    end
+  fun httpMethod buffer pos : Method.t * pos =
+    let
+      val (span, pos) = takeWhile (Char.isAlpha o Byte.byteToChar) buffer pos
+      val method =
+        case #len span of
+          3 =>
+            if Span.equalString buffer span "GET" then Method.GET
+            else if Span.equalString buffer span "PUT" then Method.PUT
+            else raise (Error InvalidMethod)
+        | 4 =>
+            if Span.equalString buffer span "POST" then Method.POST
+            else if Span.equalString buffer span "HEAD" then Method.HEAD
+            else raise (Error InvalidMethod)
+        | 5 =>
+            if Span.equalString buffer span "PATCH" then Method.PATCH
+            else if Span.equalString buffer span "TRACE" then Method.TRACE
+            else raise (Error InvalidMethod)
+        | 6 =>
+            if Span.equalString buffer span "DELETE" then Method.DELETE
+            else raise (Error InvalidMethod)
+        | 7 =>
+            if Span.equalString buffer span "OPTIONS" then Method.OPTIONS
+            else if Span.equalString buffer span "CONNECT" then Method.CONNECT
+            else raise (Error InvalidMethod)
+        | _ => raise (Error InvalidMethod)
+    in
+      (method, pos)
+    end
+  fun httpTarget buffer pos : Span.t * pos =
+    let
+      fun isEnd ch = Char.isSpace ch orelse ch = #"\r"
+      val (target, pos) = takeWhile (not o isEnd o Byte.byteToChar) buffer pos
+    in
+      if #len target = 0 then raise (Error InvalidTarget) else (target, pos)
+    end
+
+  fun requestLine buffer pos :
+    {method: Method.t, target: Span.t, version: Version.t} * pos =
+    let
+      val (method, pos) = httpMethod buffer pos
+      val pos = eatChar #" " buffer pos
+      val (target, pos) = httpTarget buffer pos
+      val pos = eatChar #" " buffer pos
+      val (version, pos) = httpVersion buffer pos
+      val pos = eatCtrlf buffer pos
+    in
+      ({method = method, target = target, version = version}, pos)
+    end
+
 (*#showBasis "main_63.basis"*)
 end
 
@@ -103,10 +225,15 @@ struct
     let
       val slice = Word8ArraySlice.slice (buffer, !read, NONE)
       val n = Socket.recvArr (socket, slice)
-      val () = read := (!read) + n
-      val _ = Unsafe.Word8Array.sub (buffer, n)
+      val span = {offset = !read, len = n}
+      val () = read := !read + n
     in
-      ()
+      span
+    end
+
+  fun readRequestLine ({buffer, read}: t)
+    (socket: ('a, Socket.active Socket.stream) Socket.sock) =
+    let in raise Fail ""
     end
 end
 
