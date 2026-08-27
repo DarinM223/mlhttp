@@ -156,6 +156,7 @@ struct
     let
       val pos = eatString "HTTP/1." buffer pos
       val ch = peekChar buffer pos
+      val pos = eatChar ch buffer pos
     in
       if ch = #"0" then (Version.HTTP_1_0, pos)
       else if ch = #"1" then (Version.HTTP_1_1, pos)

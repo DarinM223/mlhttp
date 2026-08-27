@@ -1,0 +1,45 @@
+structure Method =
+struct
+  open Method
+  val t =
+    let
+      open Generic
+    in
+      data'
+        (C0' "GET" +` C0' "HEAD" +` C0' "POST" +` C0' "PUT" +` C0' "DELETE" +`
+           C0' "CONNECT" +` C0' "OPTIONS" +` C0' "TRACE" +` C0' "PATCH")
+        ( fn PATCH => INR ()
+           | TRACE => INL (INR ())
+           | OPTIONS => INL (INL (INR ()))
+           | CONNECT => INL (INL (INL (INR ())))
+           | DELETE => INL (INL (INL (INL (INR ()))))
+           | PUT => INL (INL (INL (INL (INL (INR ())))))
+           | POST => INL (INL (INL (INL (INL (INL (INR ()))))))
+           | HEAD => INL (INL (INL (INL (INL (INL (INL (INR ())))))))
+           | GET => INL (INL (INL (INL (INL (INL (INL (INL ())))))))
+        , fn INR () => PATCH
+           | INL (INR ()) => TRACE
+           | INL (INL (INR ())) => OPTIONS
+           | INL (INL (INL (INR ()))) => CONNECT
+           | INL (INL (INL (INL (INR ())))) => DELETE
+           | INL (INL (INL (INL (INL (INR ()))))) => PUT
+           | INL (INL (INL (INL (INL (INL (INR ())))))) => POST
+           | INL (INL (INL (INL (INL (INL (INL (INR ()))))))) => HEAD
+           | INL (INL (INL (INL (INL (INL (INL (INL ()))))))) => GET
+        )
+    end
+end
+
+structure Version =
+struct
+  open Version
+  val t =
+    let
+      open Generic
+    in
+      data' (C0' "HTTP_1_0" +` C0' "HTTP_1_1")
+        ( fn HTTP_1_1 => INR () | HTTP_1_0 => INL ()
+        , fn INR () => HTTP_1_1 | INL () => HTTP_1_0
+        )
+    end
+end

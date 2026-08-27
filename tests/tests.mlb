@@ -4,4 +4,5 @@ $(SML_LIB)/basis/basis.mlb
 ../lib/github.com/DarinM223/generic/lib-all.mlb
 ../mlhttp.mlb
 tests.sml
+generics.sml
 simple.sml
