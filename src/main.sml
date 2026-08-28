@@ -63,6 +63,27 @@ struct
         end;
       if !found then !p else ~1
     end
+
+  val tokenChars =
+    [ #"!"
+    , #"#"
+    , #"$"
+    , #"%"
+    , #"&"
+    , #"'"
+    , #"*"
+    , #"+"
+    , #"-"
+    , #"."
+    , #"^"
+    , #"_"
+    , #"`"
+    , #"|"
+    , #"~"
+    ]
+  fun isToken (ch: char) =
+    (ch >= #"a" andalso ch <= #"z") orelse (ch >= #"A" andalso ch <= #"Z")
+    orelse List.exists (fn ch' => ch = ch') tokenChars
 end
 
 structure Method =
@@ -192,7 +213,7 @@ struct
     end
   fun httpTarget buffer pos : Span.t * pos =
     let
-      fun isEnd ch = Char.isSpace ch orelse ch = #"\r"
+      fun isEnd ch = ch = #" " orelse ch = #"\r"
       val (target, pos) = takeWhile (not o isEnd o Byte.byteToChar) buffer pos
     in
       if #len target = 0 then raise (Error InvalidTarget) else (target, pos)
@@ -210,6 +231,35 @@ struct
     in
       ({method = method, target = target, version = version}, pos)
     end
+  fun header buffer pos : {header: Span.t, value: Span.t} * pos =
+    let
+      val (name, pos) =
+        takeWhile (BufferUtils.isToken o Byte.byteToChar) buffer pos
+      val () = guard (#len name > 0) Malformed
+      val pos = eatChar #":" buffer pos
+      val valueStart = skipWhile (Char.isSpace o Byte.byteToChar) buffer pos
+      val ctrlfPos =
+        BufferUtils.findRegisteredNurse buffer valueStart
+          (Word8Array.length buffer)
+      val () = guard (ctrlfPos >= 0) Partial
+      val valueEnd = ref ctrlfPos
+    in
+      while
+        !valueEnd > valueStart
+        andalso
+        Char.isSpace (Byte.byteToChar (Unsafe.Word8Array.sub
+          (buffer, !valueEnd - 1)))
+      do valueEnd := !valueEnd - 1;
+      ( { header = name
+        , value = {offset = valueStart, len = !valueEnd - valueStart}
+        }
+      , ctrlfPos + 2
+      )
+    end
+  fun isHeadersEnd buffer pos : bool =
+    remaining buffer pos >= 2
+    andalso Byte.byteToChar (Unsafe.Word8Array.sub (buffer, pos)) = #"\r"
+    andalso Byte.byteToChar (Unsafe.Word8Array.sub (buffer, pos + 1)) = #"\n"
 
 (*#showBasis "main_63.basis"*)
 end
