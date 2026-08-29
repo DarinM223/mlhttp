@@ -3,6 +3,8 @@ struct
   type t = {offset: int, len: int}
   fun toSlice buffer ({offset, len}: t) =
     Word8ArraySlice.slice (buffer, offset, SOME len)
+  fun toString buffer =
+    Byte.bytesToString o Word8ArraySlice.vector o toSlice buffer
   fun equal buffer (span1: t) (span2: t) =
     #len span1 = #len span2
     andalso
@@ -84,6 +86,7 @@ struct
   fun isToken (ch: char) =
     (ch >= #"a" andalso ch <= #"z") orelse (ch >= #"A" andalso ch <= #"Z")
     orelse List.exists (fn ch' => ch = ch') tokenChars
+  fun isSpace ch = ch = #" " orelse ch = #"\t"
 end
 
 structure Method =
@@ -237,7 +240,8 @@ struct
         takeWhile (BufferUtils.isToken o Byte.byteToChar) buffer pos
       val () = guard (#len name > 0) Malformed
       val pos = eatChar #":" buffer pos
-      val valueStart = skipWhile (Char.isSpace o Byte.byteToChar) buffer pos
+      val valueStart =
+        skipWhile (BufferUtils.isSpace o Byte.byteToChar) buffer pos
       val ctrlfPos =
         BufferUtils.findRegisteredNurse buffer valueStart
           (Word8Array.length buffer)
@@ -247,7 +251,7 @@ struct
       while
         !valueEnd > valueStart
         andalso
-        Char.isSpace (Byte.byteToChar (Unsafe.Word8Array.sub
+        BufferUtils.isSpace (Byte.byteToChar (Unsafe.Word8Array.sub
           (buffer, !valueEnd - 1)))
       do valueEnd := !valueEnd - 1;
       ( { header = name

@@ -46,10 +46,124 @@ val () =
          thatEq int {expect = String.size test, actual = pos};
          thatEq Method.t {expect = Method.GET, actual = method};
          thatEq Version.t {expect = Version.HTTP_1_0, actual = version};
-         thatEq string
-           { expect = "/foo"
-           , actual =
-               (Byte.bytesToString o Word8ArraySlice.vector o Span.toSlice arr)
-                 target
+         thatEq string {expect = "/foo", actual = Span.toString arr target}
+       end)) (* ----------------------------------------------- *)
+    (title "Parses HTTP headers")
+    (test (fn () =>
+       let
+         val test =
+           "Host: api.example.com\r\n\
+           \User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\n\
+           \Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n\
+           \Accept-Language: en-US,en;q=0.5\r\n\
+           \Accept-Encoding: gzip, deflate, br\r\n\
+           \Connection: keep-alive\r\n\
+           \If-None-Match: \"W/foo-bar-123456\"\r\n\
+           \\r\n"
+         val buffer = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (buffer, 0, Substring.full test)
+         val pos = 0
+         val ({header, value}, pos) = Parser.header buffer pos
+         val () = thatEq string
+           {expect = "Host", actual = Span.toString buffer header}
+         val () = thatEq string
+           {expect = "api.example.com", actual = Span.toString buffer value}
+         val ({header, value}, pos) = Parser.header buffer pos
+         val () = thatEq string
+           {expect = "User-Agent", actual = Span.toString buffer header}
+         val () = thatEq string
+           { expect = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+           , actual = Span.toString buffer value
            }
+         val ({header, value}, pos) = Parser.header buffer pos
+         val () = thatEq string
+           {expect = "Accept", actual = Span.toString buffer header}
+         val () = thatEq string
+           { expect =
+               "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+           , actual = Span.toString buffer value
+           }
+         val ({header, value}, pos) = Parser.header buffer pos
+         val () = thatEq string
+           {expect = "Accept-Language", actual = Span.toString buffer header}
+         val () = thatEq string
+           {expect = "en-US,en;q=0.5", actual = Span.toString buffer value}
+         val ({header, value}, pos) = Parser.header buffer pos
+         val () = thatEq string
+           {expect = "Accept-Encoding", actual = Span.toString buffer header}
+         val () = thatEq string
+           {expect = "gzip, deflate, br", actual = Span.toString buffer value}
+         val ({header, value}, pos) = Parser.header buffer pos
+         val () = thatEq string
+           {expect = "Connection", actual = Span.toString buffer header}
+         val () = thatEq string
+           {expect = "keep-alive", actual = Span.toString buffer value}
+         val ({header, value}, pos) = Parser.header buffer pos
+         val () = thatEq string
+           {expect = "If-None-Match", actual = Span.toString buffer header}
+         val () = thatEq string
+           { expect = "\"W/foo-bar-123456\""
+           , actual = Span.toString buffer value
+           }
+       in
+         thatEq bool {expect = true, actual = Parser.isHeadersEnd buffer pos};
+         ignore (Parser.eatCtrlf buffer pos)
+       end)) (* ----------------------------------------------- *)
+    (title "Parses weird HTTP headers")
+    (test (fn () =>
+       let
+         val test =
+           "content-type:application/json\r\n\
+           \X-Spaced-Header:     value-with-lots-of-leading-space\r\n\
+           \X-Trailing-Space: value-with-trailing-space   \r\n\
+           \X-Empty-Header:\r\n\
+           \\r\n"
+         val buffer = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (buffer, 0, Substring.full test)
+         val pos = 0
+         val ({header, value}, pos) = Parser.header buffer pos
+         val () = thatEq string
+           {expect = "content-type", actual = Span.toString buffer header}
+         val () = thatEq string
+           {expect = "application/json", actual = Span.toString buffer value}
+         val ({header, value}, pos) = Parser.header buffer pos
+         val () = thatEq string
+           {expect = "X-Spaced-Header", actual = Span.toString buffer header}
+         val () = thatEq string
+           { expect = "value-with-lots-of-leading-space"
+           , actual = Span.toString buffer value
+           }
+         val ({header, value}, pos) = Parser.header buffer pos
+         val () = thatEq string
+           {expect = "X-Trailing-Space", actual = Span.toString buffer header}
+         val () = thatEq string
+           { expect = "value-with-trailing-space"
+           , actual = Span.toString buffer value
+           }
+         val ({header, value}, pos) = Parser.header buffer pos
+         val () = thatEq string
+           {expect = "X-Empty-Header", actual = Span.toString buffer header}
+         val () = thatEq string
+           {expect = "", actual = Span.toString buffer value}
+       in
+         thatEq bool {expect = true, actual = Parser.isHeadersEnd buffer pos};
+         ignore (Parser.eatCtrlf buffer pos)
+       end)) (* ----------------------------------------------- *)
+    (title "Rejects bad headers")
+    (test (fn () =>
+       let
+         val test = ": value\r\n"
+         val arr = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (arr, 0, Substring.full test)
+         val () = thatFails (fn () => Parser.header arr 0)
+         val test = "X-Header-With Space: value\r\n"
+         val arr = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (arr, 0, Substring.full test)
+         val () = thatFails (fn () => Parser.header arr 0)
+         val test = "X-@Bad#Char$: value\r\n"
+         val arr = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (arr, 0, Substring.full test)
+         val () = thatFails (fn () => Parser.header arr 0)
+       in
+         ()
        end)) $
