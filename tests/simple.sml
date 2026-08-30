@@ -143,6 +143,9 @@ val () =
          val ({header, value}, pos) = Parser.header buffer pos
          val () = thatEq string
            {expect = "X-Empty-Header", actual = Span.toString buffer header}
+         val () = Span.toLower buffer header
+         val () = thatEq string
+           {expect = "x-empty-header", actual = Span.toString buffer header}
          val () = thatEq string
            {expect = "", actual = Span.toString buffer value}
        in
