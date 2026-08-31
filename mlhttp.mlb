@@ -4,5 +4,6 @@ $(SML_LIB)/basis/unsafe.mlb
 $(SML_LIB)/smlnj-lib/Util/smlnj-lib.mlb
 src/utils.sml
 src/http.sml
+src/header-names.sml
 src/parser.sml
 src/main.sml
