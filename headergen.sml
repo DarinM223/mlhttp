@@ -45,8 +45,8 @@ fun writeStringChecking [] = TextIO.output (out, "Other\n")
   | writeStringChecking ((s, _) :: rest) =
       ( TextIO.output
           ( out
-          , "if Span.equalString buf span \"" ^ s ^ "\" then "
-            ^ headerToDatatype s ^ "\nelse "
+          , "if Span.equalString buf span \"" ^ String.map Char.toLower s
+            ^ "\" then " ^ headerToDatatype s ^ "\nelse "
           )
       ; writeStringChecking rest
       )

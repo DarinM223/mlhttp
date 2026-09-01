@@ -135,7 +135,7 @@ struct
     in
       ({method = method, target = target, version = version}, pos)
     end
-  fun header buffer pos : {header: Span.t, value: Span.t} * pos =
+  fun header buffer pos : {header: Headers.t, value: Span.t} * pos =
     let
       val (name, pos) =
         takeWhile (BufferUtils.isToken o Byte.byteToChar) buffer pos
@@ -155,7 +155,8 @@ struct
         BufferUtils.isSpace (Byte.byteToChar (Unsafe.Word8Array.sub
           (buffer, !valueEnd - 1)))
       do valueEnd := !valueEnd - 1;
-      ( { header = name
+      Span.toLower buffer name;
+      ( { header = Headers.fromSpan buffer name
         , value = {offset = valueStart, len = !valueEnd - valueStart}
         }
       , ctrlfPos + 2

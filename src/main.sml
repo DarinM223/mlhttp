@@ -21,5 +21,3 @@ struct
     let in raise Fail ""
     end
 end
-
-(*#showBasis "main_42.basis"*)

@@ -64,43 +64,62 @@ val () =
          val () = Byte.packString (buffer, 0, Substring.full test)
          val pos = 0
          val ({header, value}, pos) = Parser.header buffer pos
-         val () = thatEq string
-           {expect = "Host", actual = Span.toString buffer header}
+         val () =
+           thatEq string
+             {expect = Headers.show Headers.Host, actual = Headers.show header}
          val () = thatEq string
            {expect = "api.example.com", actual = Span.toString buffer value}
          val ({header, value}, pos) = Parser.header buffer pos
-         val () = thatEq string
-           {expect = "User-Agent", actual = Span.toString buffer header}
+         val () =
+           thatEq string
+             { expect = Headers.show Headers.User_Agent
+             , actual = Headers.show header
+             }
          val () = thatEq string
            { expect = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
            , actual = Span.toString buffer value
            }
          val ({header, value}, pos) = Parser.header buffer pos
-         val () = thatEq string
-           {expect = "Accept", actual = Span.toString buffer header}
+         val () =
+           thatEq string
+             { expect = Headers.show Headers.Accept
+             , actual = Headers.show header
+             }
          val () = thatEq string
            { expect =
                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
            , actual = Span.toString buffer value
            }
          val ({header, value}, pos) = Parser.header buffer pos
-         val () = thatEq string
-           {expect = "Accept-Language", actual = Span.toString buffer header}
+         val () =
+           thatEq string
+             { expect = Headers.show Headers.Accept_Language
+             , actual = Headers.show header
+             }
          val () = thatEq string
            {expect = "en-US,en;q=0.5", actual = Span.toString buffer value}
          val ({header, value}, pos) = Parser.header buffer pos
-         val () = thatEq string
-           {expect = "Accept-Encoding", actual = Span.toString buffer header}
+         val () =
+           thatEq string
+             { expect = Headers.show Headers.Accept_Encoding
+             , actual = Headers.show header
+             }
          val () = thatEq string
            {expect = "gzip, deflate, br", actual = Span.toString buffer value}
          val ({header, value}, pos) = Parser.header buffer pos
-         val () = thatEq string
-           {expect = "Connection", actual = Span.toString buffer header}
+         val () =
+           thatEq string
+             { expect = Headers.show Headers.Connection
+             , actual = Headers.show header
+             }
          val () = thatEq string
            {expect = "keep-alive", actual = Span.toString buffer value}
          val ({header, value}, pos) = Parser.header buffer pos
-         val () = thatEq string
-           {expect = "If-None-Match", actual = Span.toString buffer header}
+         val () =
+           thatEq string
+             { expect = Headers.show Headers.If_None_Match
+             , actual = Headers.show header
+             }
          val () = thatEq string
            { expect = "\"W/foo-bar-123456\""
            , actual = Span.toString buffer value
@@ -122,30 +141,33 @@ val () =
          val () = Byte.packString (buffer, 0, Substring.full test)
          val pos = 0
          val ({header, value}, pos) = Parser.header buffer pos
-         val () = thatEq string
-           {expect = "content-type", actual = Span.toString buffer header}
+         val () =
+           thatEq string
+             { expect = Headers.show Headers.Content_Type
+             , actual = Headers.show header
+             }
          val () = thatEq string
            {expect = "application/json", actual = Span.toString buffer value}
          val ({header, value}, pos) = Parser.header buffer pos
-         val () = thatEq string
-           {expect = "X-Spaced-Header", actual = Span.toString buffer header}
+         val () =
+           thatEq string
+             {expect = Headers.show Headers.Other, actual = Headers.show header}
          val () = thatEq string
            { expect = "value-with-lots-of-leading-space"
            , actual = Span.toString buffer value
            }
          val ({header, value}, pos) = Parser.header buffer pos
-         val () = thatEq string
-           {expect = "X-Trailing-Space", actual = Span.toString buffer header}
+         val () =
+           thatEq string
+             {expect = Headers.show Headers.Other, actual = Headers.show header}
          val () = thatEq string
            { expect = "value-with-trailing-space"
            , actual = Span.toString buffer value
            }
          val ({header, value}, pos) = Parser.header buffer pos
-         val () = thatEq string
-           {expect = "X-Empty-Header", actual = Span.toString buffer header}
-         val () = Span.toLower buffer header
-         val () = thatEq string
-           {expect = "x-empty-header", actual = Span.toString buffer header}
+         val () =
+           thatEq string
+             {expect = Headers.show Headers.Other, actual = Headers.show header}
          val () = thatEq string
            {expect = "", actual = Span.toString buffer value}
        in
