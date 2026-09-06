@@ -43,3 +43,21 @@ struct
         )
     end
 end
+
+structure Server =
+struct
+  open Server
+  val request_status =
+    let
+      open Generic
+    in
+      data' (C0' "NeedMore" +` C0' "Continue" +` C0' "Close")
+        ( fn Close => INR ()
+           | Continue => INL (INR ())
+           | NeedMore => INL (INL ())
+        , fn INR () => Close
+           | INL (INR ()) => Continue
+           | INL (INL ()) => NeedMore
+        )
+    end
+end

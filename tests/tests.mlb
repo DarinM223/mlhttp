@@ -6,3 +6,4 @@ $(SML_LIB)/basis/basis.mlb
 tests.sml
 generics.sml
 simple.sml
+server.sml
