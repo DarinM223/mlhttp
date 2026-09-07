@@ -24,13 +24,22 @@ struct
   fun guard condition status =
     if condition then () else raise (Error status)
 
+  fun peekByteUnsafe buffer pos : Word8.word =
+    Unsafe.Word8Array.sub (buffer, pos)
   fun peekByte buffer pos : Word8.word =
-    ( guard (not (atEnd buffer pos)) Partial
-    ; Unsafe.Word8Array.sub (buffer, pos)
-    )
+    (guard (not (atEnd buffer pos)) Partial; peekByteUnsafe buffer pos)
+  fun peekCharUnsafe buffer pos =
+    Byte.byteToChar (peekByteUnsafe buffer pos)
   fun peekChar buffer pos =
     Byte.byteToChar (peekByte buffer pos)
 
+  fun eatCharUnsafe expected buffer pos =
+    let
+      val ch = peekCharUnsafe buffer pos
+      val () = guard (ch = expected) Malformed
+    in
+      pos + 1
+    end
   fun eatChar expected buffer pos =
     let
       val ch = peekChar buffer pos
@@ -166,4 +175,210 @@ struct
     remaining buffer pos >= 2
     andalso Byte.byteToChar (Unsafe.Word8Array.sub (buffer, pos)) = #"\r"
     andalso Byte.byteToChar (Unsafe.Word8Array.sub (buffer, pos + 1)) = #"\n"
+
+  (* TODO: parse Accept Range requests, parse host (required), parse Content Length,
+     parse ETag *)
+
+  local
+    fun parseDayname buffer pos =
+      case
+        ( peekCharUnsafe buffer pos
+        , peekCharUnsafe buffer (pos + 1)
+        , peekCharUnsafe buffer (pos + 2)
+        )
+      of
+        (#"M", #"o", #"n") => 1
+      | (#"T", #"u", #"e") => 2
+      | (#"W", #"e", #"d") => 3
+      | (#"T", #"h", #"u") => 4
+      | (#"F", #"r", #"i") => 5
+      | (#"S", #"a", #"t") => 6
+      | (#"S", #"u", #"n") => 7
+      | _ => raise (Error Malformed)
+
+    fun parseTwoDigit buffer pos =
+      let
+        val d1 = peekByteUnsafe buffer pos
+        val d2 = peekByteUnsafe buffer (pos + 1)
+        val zero = Byte.charToByte #"0"
+        val nine = Byte.charToByte #"9"
+      in
+        if d1 >= zero andalso d1 <= nine andalso d2 >= zero andalso d2 <= nine then
+          (d1 - zero) * 0w10 + (d2 - zero)
+        else
+          raise (Error Malformed)
+      end
+    fun parseFourDigit buffer pos : Word16.word =
+      let
+        val zero = Byte.charToByte #"0"
+        val nine = Byte.charToByte #"9"
+        val d1 = peekByteUnsafe buffer pos
+        val d2 = peekByteUnsafe buffer (pos + 1)
+        val d3 = peekByteUnsafe buffer (pos + 2)
+        val d4 = peekByteUnsafe buffer (pos + 3)
+        val u16 = Word16.fromLarge o Word8.toLarge
+      in
+        if
+          d1 >= zero andalso d1 <= nine andalso d2 >= zero andalso d2 <= nine
+          andalso d3 >= zero andalso d3 <= nine andalso d4 >= zero
+          andalso d4 <= nine
+        then
+          u16 (d1 - zero) * 0w1000 + u16 (d2 - zero) * 0w100
+          + u16 (d3 - zero) * 0w10 + u16 (d4 - zero)
+        else
+          raise (Error Malformed)
+      end
+
+    fun parseMonth buffer pos =
+      case
+        ( peekCharUnsafe buffer pos
+        , peekCharUnsafe buffer (pos + 1)
+        , peekCharUnsafe buffer (pos + 2)
+        )
+      of
+        (#"J", #"a", #"n") => Date.Jan
+      | (#"F", #"e", #"b") => Date.Feb
+      | (#"M", #"a", #"r") => Date.Mar
+      | (#"A", #"p", #"r") => Date.Apr
+      | (#"M", #"a", #"y") => Date.May
+      | (#"J", #"u", #"n") => Date.Jun
+      | (#"J", #"u", #"l") => Date.Jul
+      | (#"A", #"u", #"g") => Date.Aug
+      | (#"S", #"e", #"p") => Date.Sep
+      | (#"O", #"c", #"t") => Date.Oct
+      | (#"N", #"o", #"v") => Date.Nov
+      | (#"D", #"e", #"c") => Date.Dec
+      | _ => raise (Error Malformed)
+
+    fun parseIMFFixdate buffer (span: Span.t) =
+      if #len span < 29 then
+        raise (Error InvalidTarget)
+      else
+        let
+          val dayName = parseDayname buffer (#offset span)
+          val pos = #offset span + 3
+          val pos = eatCharUnsafe #"," buffer pos
+          val pos = eatCharUnsafe #" " buffer pos
+          val day = parseTwoDigit buffer pos
+          val pos = eatCharUnsafe #" " buffer (pos + 2)
+          val month = parseMonth buffer pos
+          val pos = eatCharUnsafe #" " buffer (pos + 3)
+          val year = parseFourDigit buffer pos
+          val pos = eatCharUnsafe #" " buffer (pos + 4)
+          val hour = parseTwoDigit buffer pos
+          val pos = eatCharUnsafe #":" buffer (pos + 2)
+          val min = parseTwoDigit buffer pos
+          val pos = eatCharUnsafe #":" buffer (pos + 2)
+          val sec = parseTwoDigit buffer pos
+          val pos = eatCharUnsafe #" " buffer (pos + 2)
+          val pos = eatCharUnsafe #"G" buffer pos
+          val pos = eatCharUnsafe #"M" buffer pos
+          val pos = eatCharUnsafe #"T" buffer pos
+        in
+          ( Date.date
+              { year = Word16.toInt year
+              , month = month
+              , day = Word8.toInt day
+              , hour = Word8.toInt hour
+              , minute = Word8.toInt min
+              , second = Word8.toInt sec
+              , offset = NONE
+              }
+          , pos
+          )
+        end
+    fun parseRFC850Date buffer (span: Span.t) =
+      let
+        (* Skip day of the week, not necessary for parsing *)
+        val pos = ref (#offset span)
+        val () =
+          while
+            !pos < #offset span + 10
+            andalso not (peekCharUnsafe buffer (!pos) = #",")
+          do pos := !pos + 1
+        val () =
+          if
+            !pos >= #offset span + #len span
+            orelse peekCharUnsafe buffer (!pos) <> #","
+          then raise Error InvalidTarget
+          else ()
+        val pos = eatCharUnsafe #" " buffer (!pos)
+        val day = parseTwoDigit buffer pos
+        val pos = eatCharUnsafe #"-" buffer (pos + 2)
+        val month = parseMonth buffer pos
+        val pos = eatCharUnsafe #"-" buffer (pos + 3)
+        val year = Word8.toInt (parseTwoDigit buffer pos)
+        val pos = eatCharUnsafe #" " buffer (pos + 2)
+        val hour = parseTwoDigit buffer pos
+        val pos = eatCharUnsafe #":" buffer (pos + 2)
+        val min = parseTwoDigit buffer pos
+        val pos = eatCharUnsafe #":" buffer (pos + 2)
+        val sec = parseTwoDigit buffer pos
+        val pos = eatCharUnsafe #" " buffer (pos + 2)
+        val pos = eatCharUnsafe #"G" buffer pos
+        val pos = eatCharUnsafe #"M" buffer pos
+        val pos = eatCharUnsafe #"T" buffer pos
+      in
+        ( Date.date
+            { year = (if year >= 70 then 1900 + year else 2000 + year)
+            , month = month
+            , day = Word8.toInt day
+            , hour = Word8.toInt hour
+            , minute = Word8.toInt min
+            , second = Word8.toInt sec
+            , offset = NONE
+            }
+        , pos
+        )
+      end
+    fun parseAsctimeDate buffer (span: Span.t) =
+      let
+        val dayName = parseDayname buffer (#offset span)
+        val pos = #offset span + 3
+        val pos = eatCharUnsafe #" " buffer pos
+        val month = parseMonth buffer pos
+        val pos = eatCharUnsafe #" " buffer (pos + 3)
+        val day =
+          if peekCharUnsafe buffer pos = #" " then
+            let
+              val ch = peekByteUnsafe buffer (pos + 1)
+              val zero = Byte.charToByte #"0"
+              val nine = Byte.charToByte #"9"
+            in
+              if ch >= zero andalso ch <= nine then ch - zero
+              else raise Error Malformed
+            end
+          else
+            parseTwoDigit buffer pos
+        val pos = eatCharUnsafe #" " buffer (pos + 2)
+        val hour = parseTwoDigit buffer pos
+        val pos = eatCharUnsafe #":" buffer (pos + 2)
+        val min = parseTwoDigit buffer pos
+        val pos = eatCharUnsafe #":" buffer (pos + 2)
+        val sec = parseTwoDigit buffer pos
+        val pos = eatCharUnsafe #" " buffer (pos + 2)
+        val year = parseFourDigit buffer pos
+      in
+        ( Date.date
+            { year = Word16.toInt year
+            , month = month
+            , day = Word8.toInt day
+            , hour = Word8.toInt hour
+            , minute = Word8.toInt min
+            , second = Word8.toInt sec
+            , offset = NONE
+            }
+        , pos
+        )
+      end
+  in
+    fun parseDate buffer (span: Span.t) =
+      if #len span < 24 then
+        raise (Error InvalidTarget)
+      else
+        case peekCharUnsafe buffer (#offset span + 3) of
+          #"," => parseIMFFixdate buffer span
+        | #" " => parseAsctimeDate buffer span
+        | _ => parseRFC850Date buffer span
+  end
 end
