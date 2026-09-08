@@ -282,7 +282,7 @@ struct
               , hour = Word8.toInt hour
               , minute = Word8.toInt min
               , second = Word8.toInt sec
-              , offset = NONE
+              , offset = SOME Time.zeroTime
               }
           , pos
           )
@@ -296,13 +296,13 @@ struct
             !pos < #offset span + 10
             andalso not (peekCharUnsafe buffer (!pos) = #",")
           do pos := !pos + 1
-        val () =
+        val pos =
           if
             !pos >= #offset span + #len span
             orelse peekCharUnsafe buffer (!pos) <> #","
           then raise Error InvalidTarget
-          else ()
-        val pos = eatCharUnsafe #" " buffer (!pos)
+          else eatCharUnsafe #"," buffer (!pos)
+        val pos = eatCharUnsafe #" " buffer pos
         val day = parseTwoDigit buffer pos
         val pos = eatCharUnsafe #"-" buffer (pos + 2)
         val month = parseMonth buffer pos
@@ -326,7 +326,7 @@ struct
             , hour = Word8.toInt hour
             , minute = Word8.toInt min
             , second = Word8.toInt sec
-            , offset = NONE
+            , offset = SOME Time.zeroTime
             }
         , pos
         )
@@ -366,9 +366,9 @@ struct
             , hour = Word8.toInt hour
             , minute = Word8.toInt min
             , second = Word8.toInt sec
-            , offset = NONE
+            , offset = SOME Time.zeroTime
             }
-        , pos
+        , pos + 4
         )
       end
   in

@@ -191,4 +191,56 @@ val () =
          val () = thatFails (fn () => Parser.header arr 0)
        in
          ()
+       end)) (* ----------------------------------------------- *)
+    (title "Parses IMF fixdate")
+    (test (fn () =>
+       let
+         val test = "Sun, 06 Nov 1994 08:49:37 GMT   "
+         val arr = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (arr, 0, Substring.full test)
+         val span = {offset = 0, len = String.size test}
+         val (date, pos) = Parser.parseDate arr span
+       in
+         thatEq int {expect = String.size test - 3, actual = pos};
+         thatEq string
+           {expect = "Sun Nov 06 08:49:37 1994", actual = Date.toString date}
+       end)) (* ----------------------------------------------- *)
+    (title "Parses RFC 850 date")
+    (test (fn () =>
+       let
+         val test = "Sunday, 06-Nov-94 08:49:37 GMT   "
+         val arr = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (arr, 0, Substring.full test)
+         val span = {offset = 0, len = String.size test}
+         val (date, pos) = Parser.parseDate arr span
+       in
+         thatEq int {expect = String.size test - 3, actual = pos};
+         thatEq string
+           {expect = "Sun Nov 06 08:49:37 1994", actual = Date.toString date}
+       end)) (* ----------------------------------------------- *)
+    (title "Parses asctime date with one digit day")
+    (test (fn () =>
+       let
+         val test = "Sun Nov  6 08:49:37 1994   "
+         val arr = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (arr, 0, Substring.full test)
+         val span = {offset = 0, len = String.size test}
+         val (date, pos) = Parser.parseDate arr span
+       in
+         thatEq int {expect = String.size test - 3, actual = pos};
+         thatEq string
+           {expect = "Sun Nov 06 08:49:37 1994", actual = Date.toString date}
+       end)) (* ----------------------------------------------- *)
+    (title "Parses asctime date with two digit day")
+    (test (fn () =>
+       let
+         val test = "Thu Nov 10 08:49:37 1994   "
+         val arr = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (arr, 0, Substring.full test)
+         val span = {offset = 0, len = String.size test}
+         val (date, pos) = Parser.parseDate arr span
+       in
+         thatEq int {expect = String.size test - 3, actual = pos};
+         thatEq string
+           {expect = "Thu Nov 10 08:49:37 1994", actual = Date.toString date}
        end)) $
