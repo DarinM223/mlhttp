@@ -243,4 +243,49 @@ val () =
          thatEq int {expect = String.size test - 3, actual = pos};
          thatEq string
            {expect = "Thu Nov 10 08:49:37 1994", actual = Date.toString date}
+       end))
+    (* ----------------------------------------------- *)
+    (title "Parses ETag header")
+    (test (fn () =>
+       let
+         val test = "W/\"0815\""
+         val arr = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (arr, 0, Substring.full test)
+         val span = {offset = 0, len = String.size test}
+         val (weak, etag) = Parser.parseETag arr span
+         val () = thatEq bool {expect = true, actual = weak};
+         val () = thatEq string
+           {expect = "0815", actual = Span.toString arr etag}
+
+         val test = "W/\"\""
+         val arr = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (arr, 0, Substring.full test)
+         val span = {offset = 0, len = String.size test}
+         val (weak, etag) = Parser.parseETag arr span
+         val () = thatEq bool {expect = true, actual = weak};
+         val () = thatEq string {expect = "", actual = Span.toString arr etag}
+
+         val test = "\"33a64df551425fcc55e4d42a148795d9f25f89d4\""
+         val arr = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (arr, 0, Substring.full test)
+         val span = {offset = 0, len = String.size test}
+         val (weak, etag) = Parser.parseETag arr span
+         val () = thatEq bool {expect = false, actual = weak};
+         val () = thatEq string
+           { expect = "33a64df551425fcc55e4d42a148795d9f25f89d4"
+           , actual = Span.toString arr etag
+           }
+
+         val test = "\"'"
+         val arr = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (arr, 0, Substring.full test)
+         val span = {offset = 0, len = String.size test}
+         val () = thatFails (fn () => Parser.parseETag arr span)
+
+         val test = "W/\"'''"
+         val arr = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (arr, 0, Substring.full test)
+         val span = {offset = 0, len = String.size test}
+       in
+         thatFails (fn () => Parser.parseETag arr span)
        end)) $

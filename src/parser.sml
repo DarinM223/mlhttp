@@ -179,6 +179,35 @@ struct
   (* TODO: parse Accept Range requests, parse host (required), parse Content Length,
      parse ETag *)
 
+  fun parseETag buffer (span: Span.t) =
+    if #len span < 2 then
+      raise Error InvalidTarget
+    else
+      let
+        val pos = #offset span
+        val c1 = peekCharUnsafe buffer (pos + 1)
+        val (weak, pos) =
+          if
+            peekCharUnsafe buffer pos = #"W"
+            andalso peekCharUnsafe buffer (pos + 1) = #"/"
+            andalso #len span >= 4
+          then (true, pos + 2)
+          else (false, pos)
+      in
+        if
+          peekCharUnsafe buffer pos = #"\""
+          andalso peekCharUnsafe buffer (#len span - 1) = #"\""
+        then (weak, {offset = pos + 1, len = #len span - pos - 2})
+        else raise Error InvalidTarget
+      end
+  fun parseIfMatch buffer (span: Span.t) =
+    let
+      val pos =
+        skipWhile (BufferUtils.isSpace o Byte.byteToChar) buffer (#offset span)
+    in
+      ()
+    end
+
   local
     fun parseDayname buffer pos =
       case
