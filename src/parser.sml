@@ -181,7 +181,7 @@ struct
 
   fun parseETag buffer (span: Span.t) =
     if #len span < 2 then
-      raise Error InvalidTarget
+      raise (Error InvalidTarget)
     else
       let
         val pos = #offset span
@@ -198,14 +198,65 @@ struct
           peekCharUnsafe buffer pos = #"\""
           andalso peekCharUnsafe buffer (#len span - 1) = #"\""
         then (weak, {offset = pos + 1, len = #len span - pos - 2})
-        else raise Error InvalidTarget
+        else raise (Error InvalidTarget)
       end
-  fun parseIfMatch buffer (span: Span.t) =
+
+  datatype match_cond = Any | Tags | Empty
+
+  fun parseIfMatch buffer (tags: (bool * Span.t) array) (span: Span.t) =
     let
-      val pos =
-        skipWhile (BufferUtils.isSpace o Byte.byteToChar) buffer (#offset span)
+      val ows = skipWhile (BufferUtils.isSpace o Byte.byteToChar) buffer
+      val endPos = #offset span + #len span
+      val pos = ows (#offset span)
     in
-      ()
+      if pos >= endPos then
+        (* No * or tags in header *)
+        raise (Error InvalidTarget)
+      else if peekCharUnsafe buffer pos = #"*" then
+        (* Ok if all spaces after, otherwise malformed *)
+        if ows pos >= endPos then (Any, 0) else raise (Error Malformed)
+      else
+        let
+          val pos = ref pos
+          val count = ref 0
+          val valid = ref true
+        in
+          while !pos < endPos do
+            let
+              val start = !pos
+              val pos' =
+                if
+                  start + 1 < endPos andalso peekCharUnsafe buffer start = #"W"
+                  andalso peekCharUnsafe buffer (start + 1) = #"/"
+                then start + 2
+                else start
+              val (quotes, pos') =
+                if pos' < endPos andalso peekCharUnsafe buffer pos' = #"\"" then
+                  (true, pos' + 1)
+                else
+                  (false, pos')
+              val () = pos := pos'
+              val quotes = ref quotes
+              val () =
+                while
+                  !pos < endPos andalso peekCharUnsafe buffer (!pos) <> #","
+                  andalso not (!quotes)
+                do ( if peekCharUnsafe buffer (!pos) = #"\"" then
+                       if !quotes then quotes := false
+                       else raise (Error Malformed)
+                     else
+                       ()
+                   ; pos := !pos + 1
+                   )
+              (* make span for etag by looking for ',' after '\"' if quotes are on *)
+              val span = {offset = start, len = !pos - start}
+              val (weak, tag) = parseETag buffer span
+            in
+              pos := ows (!pos + 1);
+              Array.update (tags, !count, (weak, tag))
+            end;
+          (Tags, !count)
+        end
     end
 
   local
@@ -329,7 +380,7 @@ struct
           if
             !pos >= #offset span + #len span
             orelse peekCharUnsafe buffer (!pos) <> #","
-          then raise Error InvalidTarget
+          then raise (Error InvalidTarget)
           else eatCharUnsafe #"," buffer (!pos)
         val pos = eatCharUnsafe #" " buffer pos
         val day = parseTwoDigit buffer pos
@@ -375,7 +426,7 @@ struct
               val nine = Byte.charToByte #"9"
             in
               if ch >= zero andalso ch <= nine then ch - zero
-              else raise Error Malformed
+              else raise (Error Malformed)
             end
           else
             parseTwoDigit buffer pos
