@@ -196,7 +196,7 @@ struct
       in
         if
           peekCharUnsafe buffer pos = #"\""
-          andalso peekCharUnsafe buffer (#len span - 1) = #"\""
+          andalso peekCharUnsafe buffer (#offset span + #len span - 1) = #"\""
         then (weak, {offset = pos + 1, len = #len span - pos - 2})
         else raise (Error InvalidTarget)
       end
@@ -217,30 +217,34 @@ struct
         if ows pos >= endPos then (Any, 0) else raise (Error Malformed)
       else
         let
+          fun spaceOrComma ch = BufferUtils.isSpace ch orelse ch = #","
+          val skip = skipWhile (spaceOrComma o Byte.byteToChar) buffer
           val pos = ref pos
           val count = ref 0
-          val valid = ref true
         in
           while !pos < endPos do
             let
               val start = !pos
-              val pos' =
+              val () =
                 if
                   start + 1 < endPos andalso peekCharUnsafe buffer start = #"W"
                   andalso peekCharUnsafe buffer (start + 1) = #"/"
-                then start + 2
-                else start
-              val (quotes, pos') =
-                if pos' < endPos andalso peekCharUnsafe buffer pos' = #"\"" then
-                  (true, pos' + 1)
+                then pos := start + 2
+                else pos := start
+              val quotes = ref false
+              val () =
+                if !pos < endPos andalso peekCharUnsafe buffer (!pos) = #"\"" then
+                  (quotes := true; pos := !pos + 1)
                 else
-                  (false, pos')
-              val () = pos := pos'
-              val quotes = ref quotes
+                  ()
               val () =
                 while
-                  !pos < endPos andalso peekCharUnsafe buffer (!pos) <> #","
-                  andalso not (!quotes)
+                  !pos < endPos
+                  andalso
+                  (!quotes
+                   orelse
+                   (peekCharUnsafe buffer (!pos) <> #","
+                    andalso peekCharUnsafe buffer (!pos) <> #" "))
                 do ( if peekCharUnsafe buffer (!pos) = #"\"" then
                        if !quotes then quotes := false
                        else raise (Error Malformed)
@@ -252,8 +256,9 @@ struct
               val span = {offset = start, len = !pos - start}
               val (weak, tag) = parseETag buffer span
             in
-              pos := ows (!pos + 1);
-              Array.update (tags, !count, (weak, tag))
+              pos := skip (!pos);
+              Array.update (tags, !count, (weak, tag));
+              count := !count + 1
             end;
           (Tags, !count)
         end

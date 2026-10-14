@@ -61,3 +61,17 @@ struct
         )
     end
 end
+
+structure Parser =
+struct
+  open Parser
+  val match_cond =
+    let
+      open Generic
+    in
+      data' (C0' "Any" +` C0' "Tags" +` C0' "Empty")
+        ( fn Empty => INR () | Tags => INL (INR ()) | Any => INL (INL ())
+        , fn INR () => Empty | INL (INR ()) => Tags | INL (INL ()) => Any
+        )
+    end
+end

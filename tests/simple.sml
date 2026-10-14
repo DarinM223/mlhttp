@@ -243,8 +243,7 @@ val () =
          thatEq int {expect = String.size test - 3, actual = pos};
          thatEq string
            {expect = "Thu Nov 10 08:49:37 1994", actual = Date.toString date}
-       end))
-    (* ----------------------------------------------- *)
+       end)) (* ----------------------------------------------- *)
     (title "Parses ETag header")
     (test (fn () =>
        let
@@ -288,4 +287,19 @@ val () =
          val span = {offset = 0, len = String.size test}
        in
          thatFails (fn () => Parser.parseETag arr span)
+       end)) (* ----------------------------------------------- *)
+    (title "Parses normal If-Match header")
+    (test (fn () =>
+       let
+         val tags = Array.array (100, (false, Span.empty))
+         val test =
+           "   W/\"0815\"    ,W/\",,\",   \"33a64df551425fcc55e4d42a148795d9f25f89d4\"  "
+         val buf = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (buf, 0, Substring.full test)
+         val span = {offset = 0, len = String.size test}
+         val (result, count) = Parser.parseIfMatch buf tags span
+       in
+         thatEq Parser.match_cond {expect = Parser.Tags, actual = result};
+         thatEq int {expect = 3, actual = count}
        end)) $
+(*#showBasis "simple_304.basis"*)

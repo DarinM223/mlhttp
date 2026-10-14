@@ -1,6 +1,7 @@
 structure Span =
 struct
   type t = {offset: int, len: int}
+  val empty = {offset = 0, len = 0}
   fun toSlice buffer ({offset, len}: t) =
     Word8ArraySlice.slice (buffer, offset, SOME len)
   fun toString buffer =
