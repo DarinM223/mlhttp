@@ -297,7 +297,7 @@ val () =
          val buf = Word8Array.array (String.size test, 0w0)
          val () = Byte.packString (buf, 0, Substring.full test)
          val span = {offset = 0, len = String.size test}
-         val (result, count) = Parser.parseIfMatch buf tags span
+         val (result, count) = Parser.parseIfMatch buf tags 0 span
        in
          thatEq Parser.match_cond {expect = Parser.Tags, actual = result};
          thatEq int {expect = 3, actual = count}

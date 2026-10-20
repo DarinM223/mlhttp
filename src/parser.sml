@@ -62,6 +62,7 @@ struct
         );
       pos + len
     end
+
   fun eatCtrlf buffer pos =
     let val pos = eatChar #"\r" buffer pos
     in eatChar #"\n" buffer pos
@@ -83,6 +84,14 @@ struct
       while
         not (atEnd buffer (!p)) andalso f (Unsafe.Word8Array.sub (buffer, !p))
       do p := !p + 1;
+      !p
+    end
+  fun skipWhileBounded f buffer {startPos: pos, endPos: pos} =
+    let
+      val p = ref startPos
+    in
+      while !p < endPos andalso f (Unsafe.Word8Array.sub (buffer, !p)) do
+        p := !p + 1;
       !p
     end
 
@@ -178,6 +187,87 @@ struct
 
   (* TODO: parse Accept Range requests, parse host (required), parse Content Length,
      parse ETag *)
+  val zero = Byte.charToByte #"0"
+  val nine = Byte.charToByte #"9"
+
+  fun parseInt64Bounded buffer {startPos: pos, endPos: pos} :
+    {valid: bool, integer: Int64.int, pos: pos} =
+    let
+      val pos = ref startPos
+      val acc: Int64.int ref = ref 0
+      val valid = ref true
+      val overflow = ref false
+    in
+      while !valid andalso !pos < endPos do
+        let
+          val d = peekByteUnsafe buffer (!pos)
+        in
+          if d >= zero andalso d <= nine then
+            let
+              val digit = Int64.fromInt (Word8.toInt (Word8.- (d, zero)))
+              val acc' = let open Int64 in !acc * 10 + digit end
+            in
+              if acc' < !acc then (overflow := true; valid := false)
+              else (acc := acc'; pos := !pos + 1)
+            end
+          else
+            valid := false
+        end;
+      if !overflow then {valid = false, integer = 0, pos = !pos}
+      else if !pos > startPos then {valid = true, integer = !acc, pos = !pos}
+      else {valid = false, integer = 0, pos = !pos}
+    end
+
+  local
+    fun parseSingleRange buffer (ranges: (int * int) array) (rangesCount: int)
+      {startPos: pos, endPos: pos} =
+      let
+        val pos =
+          skipWhileBounded (BufferUtils.isSpace o Byte.byteToChar) buffer
+            {startPos = startPos, endPos = endPos}
+      in
+        if pos >= endPos then
+          {parsed = false, pos = pos}
+        else
+          let
+            val c = peekCharUnsafe buffer pos
+          in
+            if c = #"-" then raise Fail "suffix"
+            else raise Fail "start-end or start-"
+          end
+      end
+
+    fun parseRegion buffer (ranges: (int * int) array) (rangesCount: int)
+      startPos len =
+      let
+        val endPos = startPos + len
+        val pos = ref startPos
+        val () =
+          while !pos < endPos andalso not (peekCharUnsafe buffer (!pos) = #"=") do
+            pos := !pos + 1
+        (* Check for "bytes" region *)
+        val () =
+          if !pos - startPos <> 5 then raise (Error InvalidTarget) else ()
+        fun checkChar (i, ch) =
+          Char.toLower (peekCharUnsafe buffer (startPos + i)) = ch
+        val () =
+          if
+            checkChar (0, #"b") andalso checkChar (1, #"y")
+            andalso checkChar (2, #"t") andalso checkChar (3, #"e")
+            andalso checkChar (4, #"s")
+          then ()
+          else raise (Error InvalidTarget)
+      (* TODO: parse ranges *)
+      in
+        raise Fail ""
+      end
+  in
+    fun parseRanges buffer (ranges: (int * int) array) (rangesCount: int)
+      (span: Span.t) =
+      let in raise Fail ""
+      end
+    (*#showBasis "parser_188.basis"*)
+  end
 
   fun parseETag buffer (span: Span.t) =
     if #len span < 2 then
@@ -203,10 +293,13 @@ struct
 
   datatype match_cond = Any | Tags | Empty
 
-  fun parseIfMatch buffer (tags: (bool * Span.t) array) (span: Span.t) =
+  fun parseIfMatch buffer (tags: (bool * Span.t) array) (tagsCount: int)
+    (span: Span.t) =
     let
-      val ows = skipWhile (BufferUtils.isSpace o Byte.byteToChar) buffer
       val endPos = #offset span + #len span
+      val ows = fn pos =>
+        skipWhileBounded (BufferUtils.isSpace o Byte.byteToChar) buffer
+          {startPos = pos, endPos = endPos}
       val pos = ows (#offset span)
     in
       if pos >= endPos then
@@ -218,9 +311,11 @@ struct
       else
         let
           fun spaceOrComma ch = BufferUtils.isSpace ch orelse ch = #","
-          val skip = skipWhile (spaceOrComma o Byte.byteToChar) buffer
+          val skip = fn pos =>
+            skipWhileBounded (spaceOrComma o Byte.byteToChar) buffer
+              {startPos = pos, endPos = endPos}
           val pos = ref pos
-          val count = ref 0
+          val count = ref tagsCount
         in
           while !pos < endPos do
             let
@@ -285,8 +380,6 @@ struct
       let
         val d1 = peekByteUnsafe buffer pos
         val d2 = peekByteUnsafe buffer (pos + 1)
-        val zero = Byte.charToByte #"0"
-        val nine = Byte.charToByte #"9"
       in
         if d1 >= zero andalso d1 <= nine andalso d2 >= zero andalso d2 <= nine then
           (d1 - zero) * 0w10 + (d2 - zero)
@@ -295,8 +388,6 @@ struct
       end
     fun parseFourDigit buffer pos : Word16.word =
       let
-        val zero = Byte.charToByte #"0"
-        val nine = Byte.charToByte #"9"
         val d1 = peekByteUnsafe buffer pos
         val d2 = peekByteUnsafe buffer (pos + 1)
         val d3 = peekByteUnsafe buffer (pos + 2)
@@ -427,8 +518,6 @@ struct
           if peekCharUnsafe buffer pos = #" " then
             let
               val ch = peekByteUnsafe buffer (pos + 1)
-              val zero = Byte.charToByte #"0"
-              val nine = Byte.charToByte #"9"
             in
               if ch >= zero andalso ch <= nine then ch - zero
               else raise (Error Malformed)
