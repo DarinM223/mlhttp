@@ -16,6 +16,7 @@ struct
   | Malformed
   | InvalidMethod
   | InvalidTarget
+  | RangeNotSatisfiable
   exception Error of status
 
   fun atEnd buffer pos = pos >= Word8Array.length buffer
@@ -190,8 +191,10 @@ struct
   val zero = Byte.charToByte #"0"
   val nine = Byte.charToByte #"9"
 
+  datatype 'a result = Ok of 'a | Err of status
+
   fun parseInt64Bounded buffer {startPos: pos, endPos: pos} :
-    {valid: bool, integer: Int64.int, pos: pos} =
+    Int64.int option * pos =
     let
       val pos = ref startPos
       val acc: Int64.int ref = ref 0
@@ -213,32 +216,66 @@ struct
           else
             valid := false
         end;
-      if !overflow then {valid = false, integer = 0, pos = !pos}
-      else if !pos > startPos then {valid = true, integer = !acc, pos = !pos}
-      else {valid = false, integer = 0, pos = !pos}
+      if !overflow then (NONE, !pos)
+      else if !pos > startPos then (SOME (!acc), !pos)
+      else (NONE, !pos)
     end
 
   local
-    fun parseSingleRange buffer (ranges: (int * int) array) (rangesCount: int)
-      {startPos: pos, endPos: pos} =
+    fun parseSingleRange buffer {startPos: pos, endPos: pos} =
       let
         val pos =
           skipWhileBounded (BufferUtils.isSpace o Byte.byteToChar) buffer
             {startPos = startPos, endPos = endPos}
       in
         if pos >= endPos then
-          {parsed = false, pos = pos}
+          (NONE, pos)
         else
           let
             val c = peekCharUnsafe buffer pos
           in
-            if c = #"-" then raise Fail "suffix"
-            else raise Fail "start-end or start-"
+            if c = #"-" then
+              case
+                parseInt64Bounded buffer {startPos = pos + 1, endPos = endPos}
+              of
+                (SOME 0, endPos) => (NONE, endPos)
+              | (SOME suffix, endPos) => (SOME (~1, suffix), endPos)
+              | (NONE, endPos) => (NONE, endPos)
+            else
+              case parseInt64Bounded buffer {startPos = pos, endPos = endPos} of
+                (SOME start, pos) =>
+                  if pos >= endPos then
+                    (NONE, pos)
+                  else if peekCharUnsafe buffer pos <> #"-" then
+                    (NONE, pos)
+                  else
+                    let
+                      val pos = pos + 1
+                      val isOpenRange =
+                        pos >= endPos
+                        orelse
+                        let val c = peekCharUnsafe buffer pos
+                        in c = #"," orelse Char.isSpace c
+                        end
+                    in
+                      if isOpenRange then
+                        (SOME (start, ~1), pos)
+                      else
+                        case
+                          parseInt64Bounded buffer
+                            {startPos = pos, endPos = endPos}
+                        of
+                          (SOME endd, pos) =>
+                            if endd < start then (NONE, pos)
+                            else (SOME (start, endd), pos)
+                        | (NONE, pos) => (NONE, pos)
+                    end
+              | (NONE, pos) => (NONE, pos)
           end
       end
-
-    fun parseRegion buffer (ranges: (int * int) array) (rangesCount: int)
-      startPos len =
+  in
+    fun parseRanges buffer (ranges: (Int64.int * Int64.int) array)
+      (rangesCount: int) startPos len : bool * int =
       let
         val endPos = startPos + len
         val pos = ref startPos
@@ -257,16 +294,32 @@ struct
             andalso checkChar (4, #"s")
           then ()
           else raise (Error InvalidTarget)
-      (* TODO: parse ranges *)
+        val () = pos := !pos + 1
+        val count = ref rangesCount
+        val valid = ref true
+        fun skipWs () =
+          pos
+          :=
+          skipWhileBounded (BufferUtils.isSpace o Byte.byteToChar) buffer
+            {startPos = !pos, endPos = endPos}
       in
-        raise Fail ""
+        while !valid andalso !pos < endPos andalso !count < Array.length ranges do
+          ( skipWs ()
+          ; case parseSingleRange buffer {startPos = !pos, endPos = endPos} of
+              (SOME range, pos') =>
+                ( Unsafe.Array.update (ranges, rangesCount, range)
+                ; count := !count + 1
+                ; skipWs ()
+                ; if !pos < endPos then
+                    (if peekCharUnsafe buffer (!pos) = #"," then pos := !pos + 1
+                     else valid := false)
+                  else
+                    ()
+                )
+            | (NONE, pos') => (pos := pos'; valid := false)
+          );
+        (!valid, !count)
       end
-  in
-    fun parseRanges buffer (ranges: (int * int) array) (rangesCount: int)
-      (span: Span.t) =
-      let in raise Fail ""
-      end
-    (*#showBasis "parser_188.basis"*)
   end
 
   fun parseETag buffer (span: Span.t) =
