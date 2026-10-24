@@ -275,12 +275,13 @@ struct
       end
   in
     fun parseRanges buffer (ranges: (Int64.int * Int64.int) array)
-      (rangesCount: int) startPos len : bool * int =
+      (rangesCount: int) (span: Span.t) : bool * int =
       let
-        val endPos = startPos + len
+        val startPos = #offset span
+        val endPos = startPos + #len span
         val pos = ref startPos
         val () =
-          while !pos < endPos andalso not (peekCharUnsafe buffer (!pos) = #"=") do
+          while !pos < endPos andalso peekCharUnsafe buffer (!pos) <> #"=" do
             pos := !pos + 1
         (* Check for "bytes" region *)
         val () =
@@ -307,7 +308,8 @@ struct
           ( skipWs ()
           ; case parseSingleRange buffer {startPos = !pos, endPos = endPos} of
               (SOME range, pos') =>
-                ( Unsafe.Array.update (ranges, rangesCount, range)
+                ( pos := pos'
+                ; Unsafe.Array.update (ranges, !count, range)
                 ; count := !count + 1
                 ; skipWs ()
                 ; if !pos < endPos then

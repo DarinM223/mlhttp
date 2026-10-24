@@ -301,5 +301,24 @@ val () =
        in
          thatEq Parser.match_cond {expect = Parser.Tags, actual = result};
          thatEq int {expect = 3, actual = count}
+       end)) (* ----------------------------------------------- *)
+    (title "Parses normal Range header")
+    (test (fn () =>
+       let
+         val ranges = Array.array (100, (~1, ~1))
+         val test = "bytes=0-499   ,500-,   -200,0-0   "
+         val buf = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (buf, 0, Substring.full test)
+         val span = {offset = 0, len = String.size test}
+         val (valid, count) = Parser.parseRanges buf ranges 0 span
+       in
+         thatEq bool {expect = true, actual = valid};
+         thatEq (list (tuple2 (int, int)))
+           { expect = [(0, 499), (500, ~1), (~1, 200), (0, 0)]
+           , actual =
+               List.map (fn (a, b) => (Int64.toInt a, Int64.toInt b))
+                 (ArraySlice.foldr op:: []
+                    (ArraySlice.slice (ranges, 0, SOME count)))
+           }
        end)) $
 (*#showBasis "simple_304.basis"*)
