@@ -320,5 +320,34 @@ val () =
                  (ArraySlice.foldr op:: []
                     (ArraySlice.slice (ranges, 0, SOME count)))
            }
+       end)) (* ----------------------------------------------- *)
+    (title "Parses normal host header")
+    (test (fn () =>
+       let
+         val test = "     example.com:8080 "
+         val buf = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (buf, 0, Substring.full test)
+         val span = {offset = 0, len = String.size test}
+         val result = Parser.parseHost buf span
+         val () = thatEq (tuple2 (option (tuple2 (string, option int32)), int))
+           {expect = (SOME ("example.com", SOME 8080), 21), actual = result}
+
+         val test = "     example.com "
+         val buf = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (buf, 0, Substring.full test)
+         val span = {offset = 0, len = String.size test}
+         val result = Parser.parseHost buf span
+         val () = thatEq (tuple2 (option (tuple2 (string, option int32)), int))
+           {expect = (SOME ("example.com", NONE), 16), actual = result}
+
+         val test = "    [2001:db8::1]:443  "
+         val buf = Word8Array.array (String.size test, 0w0)
+         val () = Byte.packString (buf, 0, Substring.full test)
+         val span = {offset = 0, len = String.size test}
+         val result = Parser.parseHost buf span
+         val () = thatEq (tuple2 (option (tuple2 (string, option int32)), int))
+           {expect = (SOME ("2001:db8::1", SOME 443), 21), actual = result}
+       in
+         ()
        end)) $
 (*#showBasis "simple_304.basis"*)

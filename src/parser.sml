@@ -6,6 +6,39 @@ sig
   val maxChunkSize: int
 end
 
+functor ParseInt(IntN: INTEGER) =
+struct
+  val zero = Byte.charToByte #"0"
+  val nine = Byte.charToByte #"9"
+
+  fun bounded buffer {startPos: int, endPos: int} : IntN.int option * int =
+    let
+      val pos = ref startPos
+      val acc: IntN.int ref = ref (IntN.fromInt 0)
+      val valid = ref true
+      val overflow = ref false
+    in
+      while !valid andalso !pos < endPos do
+        let
+          val d = Unsafe.Word8Array.sub (buffer, !pos)
+        in
+          if d >= zero andalso d <= nine then
+            let
+              val digit = IntN.fromInt (Word8.toInt (Word8.- (d, zero)))
+              val acc' = let open IntN in !acc * IntN.fromInt 10 + digit end
+            in
+              if IntN.< (acc', !acc) then (overflow := true; valid := false)
+              else (acc := acc'; pos := !pos + 1)
+            end
+          else
+            valid := false
+        end;
+      if !overflow then (NONE, !pos)
+      else if !pos > startPos then (SOME (!acc), !pos)
+      else (NONE, !pos)
+    end
+end
+
 structure Parser =
 struct
   type pos = int
@@ -188,37 +221,70 @@ struct
 
   (* TODO: parse Accept Range requests, parse host (required), parse Content Length,
      parse ETag *)
+
   val zero = Byte.charToByte #"0"
   val nine = Byte.charToByte #"9"
 
   datatype 'a result = Ok of 'a | Err of status
 
-  fun parseInt64Bounded buffer {startPos: pos, endPos: pos} :
-    Int64.int option * pos =
+  structure ParseInt32 = ParseInt(Int32)
+  structure ParseInt64 = ParseInt(Int64)
+
+  (* TODO: validate if string in "[]"" is a valid IPv6 address *)
+  fun parseHost buffer (span: Span.t) : (string * Int32.int option) option * pos =
     let
+      val startPos = #offset span
+      val endPos = startPos + #len span
+      fun skipWs pos =
+        skipWhileBounded (BufferUtils.isSpace o Byte.byteToChar) buffer
+          {startPos = pos, endPos = endPos}
+      val startPos = skipWs startPos
       val pos = ref startPos
-      val acc: Int64.int ref = ref 0
-      val valid = ref true
-      val overflow = ref false
-    in
-      while !valid andalso !pos < endPos do
-        let
-          val d = peekByteUnsafe buffer (!pos)
-        in
-          if d >= zero andalso d <= nine then
+      fun parseHost () =
+        case peekCharUnsafe buffer (!pos) of
+          #"[" =>
             let
-              val digit = Int64.fromInt (Word8.toInt (Word8.- (d, zero)))
-              val acc' = let open Int64 in !acc * 10 + digit end
+              val () =
+                while !pos < endPos andalso peekCharUnsafe buffer (!pos) <> #"]" do
+                  pos := !pos + 1
             in
-              if acc' < !acc then (overflow := true; valid := false)
-              else (acc := acc'; pos := !pos + 1)
+              if !pos >= endPos then
+                NONE
+              else
+                SOME (Span.toString buffer
+                  {offset = startPos + 1, len = !pos - startPos - 1})
+                before pos := !pos + 1
             end
-          else
-            valid := false
-        end;
-      if !overflow then (NONE, !pos)
-      else if !pos > startPos then (SOME (!acc), !pos)
-      else (NONE, !pos)
+        | _ =>
+            let
+              fun endsChar ch = ch = #":" orelse Char.isSpace ch
+              val () =
+                while
+                  !pos < endPos
+                  andalso not (endsChar (peekCharUnsafe buffer (!pos)))
+                do pos := !pos + 1
+            in
+              if !pos >= endPos then
+                NONE
+              else
+                SOME (Span.toString buffer
+                  {offset = startPos, len = !pos - startPos})
+            end
+      fun parseOptionalPort pos =
+        if pos < endPos andalso peekCharUnsafe buffer pos = #":" then
+          ParseInt32.bounded buffer {startPos = pos + 1, endPos = endPos}
+        else
+          (NONE, pos)
+    in
+      if !pos >= endPos then
+        (NONE, !pos)
+      else
+        case parseHost () of
+          SOME host =>
+            let val (port, pos) = parseOptionalPort (!pos)
+            in (SOME (host, port), pos)
+            end
+        | NONE => (NONE, !pos)
     end
 
   local
@@ -236,13 +302,13 @@ struct
           in
             if c = #"-" then
               case
-                parseInt64Bounded buffer {startPos = pos + 1, endPos = endPos}
+                ParseInt64.bounded buffer {startPos = pos + 1, endPos = endPos}
               of
                 (SOME 0, endPos) => (NONE, endPos)
               | (SOME suffix, endPos) => (SOME (~1, suffix), endPos)
               | (NONE, endPos) => (NONE, endPos)
             else
-              case parseInt64Bounded buffer {startPos = pos, endPos = endPos} of
+              case ParseInt64.bounded buffer {startPos = pos, endPos = endPos} of
                 (SOME start, pos) =>
                   if pos >= endPos then
                     (NONE, pos)
@@ -262,7 +328,7 @@ struct
                         (SOME (start, ~1), pos)
                       else
                         case
-                          parseInt64Bounded buffer
+                          ParseInt64.bounded buffer
                             {startPos = pos, endPos = endPos}
                         of
                           (SOME endd, pos) =>
@@ -610,4 +676,5 @@ struct
         | #" " => parseAsctimeDate buffer span
         | _ => parseRFC850Date buffer span
   end
+(*#showBasis "parser_643.basis"*)
 end
