@@ -9,11 +9,13 @@ fun setupSockets k =
     val serverAddr = INetSock.toAddr (Option.valOf loopback, 9999)
 
     val serverSock = INetSock.TCP.socket ()
+    val _ = Socket.Ctl.setREUSEADDR (serverSock, true)
     val _ = Socket.bind (serverSock, serverAddr)
     val _ = Socket.listen (serverSock, 5)
+    val boundAddr = Socket.Ctl.getSockName serverSock
 
     val clientSock = INetSock.TCP.socket ()
-    val _ = Socket.connect (clientSock, serverAddr)
+    val _ = Socket.connect (clientSock, boundAddr)
     val (acceptedSock, clientAddr) = Socket.accept serverSock
     fun close () =
       ( Socket.close clientSock
