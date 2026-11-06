@@ -264,11 +264,8 @@ struct
                   andalso not (endsChar (peekCharUnsafe buffer (!pos)))
                 do pos := !pos + 1
             in
-              if !pos >= endPos then
-                NONE
-              else
-                SOME (Span.toString buffer
-                  {offset = startPos, len = !pos - startPos})
+              SOME (Span.toString buffer
+                {offset = startPos, len = !pos - startPos})
             end
       fun parseOptionalPort pos =
         if pos < endPos andalso peekCharUnsafe buffer pos = #":" then
