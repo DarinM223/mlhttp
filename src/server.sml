@@ -2,6 +2,9 @@ structure HeaderArray =
   MonoArrayFn(type elem = {header: Headers.t, value: Span.t})
 structure HeaderDynarray = DynamicArrayFn(HeaderArray)
 
+structure ResponseHeaderArray = MonoArrayFn(type elem = string * string)
+structure ResponseHeaderDynArray = DynamicArrayFn(ResponseHeaderArray)
+
 structure Server =
 struct
   val chunkSize = 1024
@@ -20,7 +23,8 @@ struct
     , headers: HeaderDynarray.array
     , parsePos: int ref
     , readLength: int ref
-    , body: Word8Vector.vector option ref
+    , body: Word8Array.array
+    , bodyLen: int ref
     }
 
   datatype 'a result = Ok of 'a | Err of string
@@ -28,7 +32,7 @@ struct
   type response =
     { status: int
     , reason: string
-    , headers: (string * string) list
+    , headers: ResponseHeaderDynArray.array
     , body: Word8Vector.vector
     }
 
@@ -36,7 +40,7 @@ struct
     { method: Method.t
     , target: string
     , version: Version.t
-    , headers: (string * string) list
+    , headers: (string * string) array
     , body: Word8Vector.vector
     }
 
@@ -48,7 +52,8 @@ struct
         (32, {header = Headers.Other, value = {len = 0, offset = 0}})
     , parsePos = ref 0
     , readLength = ref 0
-    , body = ref NONE
+    , body = Unsafe.Word8Array.create chunkSize
+    , bodyLen = ref 0
     }
 
   fun shiftBuffer buffer read n =
@@ -222,7 +227,7 @@ struct
     let
       val bound = HeaderDynarray.bound headers
     in
-      List.tabulate (bound + 1, fn i =>
+      Array.tabulate (bound + 1, fn i =>
         let val {header, value} = HeaderDynarray.sub (headers, i)
         in (wireHeaderName header, Span.toString readBuffer value)
         end)
@@ -335,6 +340,67 @@ struct
       Word8Vector.concat (loop n [])
     end
 
+  (* Returns a body buffer large enough to hold [needed] bytes.  The buffer is
+     grown geometrically so that appending a body does not allocate once per
+     socket chunk. *)
+  fun ensureBodyCapacity current needed =
+    let
+      val capacity = Word8Array.length current
+      fun grow capacity =
+        if capacity >= needed then capacity else grow (capacity * 2)
+    in
+      if needed <= capacity then
+        current
+      else
+        let
+          val larger = Unsafe.Word8Array.create (grow capacity)
+          val () = Word8Array.copy {src = current, dst = larger, di = 0}
+        in
+          larger
+        end
+    end
+
+  (* Appends [n] bytes from the read buffer directly into the body buffer. *)
+  fun appendToBody ({readBuffer, parsePos, bodyLen, ...}: 'a t) body n =
+    let
+      val body = ensureBodyCapacity body (!bodyLen + n)
+      val () = Word8ArraySlice.copy
+        { src = Word8ArraySlice.slice (readBuffer, !parsePos, SOME n)
+        , dst = body
+        , di = !bodyLen
+        }
+    in
+      parsePos := !parsePos + n;
+      bodyLen := !bodyLen + n;
+      body
+    end
+
+  (* Reads exactly [n] body bytes into the body buffer. *)
+  fun readBodyBytes (state as {parsePos, readLength, bodyLen, ...}: 'a t) body n =
+    let
+      fun loop body remaining =
+        if remaining <= 0 then
+          body
+        else if !parsePos < !readLength then
+          let
+            val take = Int.min (!readLength - !parsePos, remaining)
+            val body = appendToBody state body take
+          in
+            loop body (remaining - take)
+          end
+        else
+          let
+            val () = compact state
+            val prevLength = !readLength
+            val _ = readChunk state
+          in
+            if !readLength = prevLength then raise ConnectionClosed
+            else loop body remaining
+          end
+    in
+      loop (ensureBodyCapacity body (!bodyLen + n)) n
+    end
+
   fun readLine (state as {readBuffer, parsePos, ...}: 'a t) =
     let
       val chars = ref []
@@ -389,30 +455,30 @@ struct
     in if line = "" then () else readTrailers state
     end
 
-  fun readChunkedBody state =
+  fun readChunkedBody state body =
     let
-      fun loop acc =
+      fun loop body =
         let
           val size = parseChunkSize (readLine state)
         in
           if size = 0 then
-            (readTrailers state; Word8Vector.concat (List.rev acc))
+            (readTrailers state; body)
           else
             let
-              val data = takeExact state size
+              val body = readBodyBytes state body size
               val terminator = Byte.bytesToString (takeExact state 2)
               val () =
                 if terminator = "\r\n" then ()
                 else raise (BadRequest "missing chunk terminator")
             in
-              loop (data :: acc)
+              loop body
             end
         end
     in
-      loop []
+      loop body
     end
 
-  fun readContentLength (state as {readBuffer, ...}: 'a t) span =
+  fun readContentLength (state as {readBuffer, ...}: 'a t) body span =
     let
       val endPos = #offset span + #len span
     in
@@ -422,34 +488,32 @@ struct
       of
         (SOME n, pos) =>
           if pos = endPos andalso Int32.toInt n >= 0 then
-            takeExact state (Int32.toInt n)
+            readBodyBytes state body (Int32.toInt n)
           else
             raise (Parser.Error Parser.Malformed)
       | (NONE, _) => raise (Parser.Error Parser.Malformed)
     end
 
-  fun readBody (state as {body, ...}: 'a t) =
-    case !body of
-      SOME vector => vector
-    | NONE =>
-        let
-          val vector =
-            if headerHasToken state Headers.Transfer_Encoding "chunked" then
-              readChunkedBody state
-            else
-              case getHeader state Headers.Content_Length of
-                NONE => Word8Vector.fromList []
-              | SOME span => readContentLength state span
-          val () = body := SOME vector
-        in
-          vector
-        end
+  fun readBody (state as {body, bodyLen, ...}: 'a t) =
+    let
+      val () = bodyLen := 0
+      val body =
+        if headerHasToken state Headers.Transfer_Encoding "chunked" then
+          readChunkedBody state body
+        else
+          case getHeader state Headers.Content_Length of
+            NONE => body
+          | SOME span => readContentLength state body span
+      val len = !bodyLen
+    in
+      Word8ArraySlice.vector (Word8ArraySlice.slice (body, 0, SOME len))
+    end
 
   fun drainBody state =
     ignore (readBody state)
 
   fun reset
-    (state as {readBuffer, parsePos, readLength, headers, body, ...}: 'a t) =
+    (state as {readBuffer, parsePos, readLength, headers, bodyLen, ...}: 'a t) =
     let
       val remaining = !readLength - !parsePos
     in
@@ -462,8 +526,9 @@ struct
         readLength := remaining;
       parsePos := 0;
       HeaderDynarray.truncate (headers, 0);
-      body := NONE
+      bodyLen := 0
     end
+
 
   fun httpDate () =
     Date.fmt "%a, %d %b %Y %H:%M:%S GMT" (Date.fromTimeUniv (Time.now ()))
@@ -472,69 +537,125 @@ struct
     String.map Char.toLower headerName = String.map Char.toLower name
 
   fun responseHasHeader name ({headers, ...}: response) =
-    List.exists (headerNameEquals name) headers
+    let
+      val bound = ResponseHeaderDynArray.bound headers
+      fun loop i =
+        if i > bound then
+          false
+        else
+          headerNameEquals name (ResponseHeaderDynArray.sub (headers, i))
+          orelse loop (i + 1)
+    in
+      loop 0
+    end
 
   fun addResponseHeader name value (response as {headers, ...}: response) =
     if responseHasHeader name response then
       response
     else
-      { status = #status response
-      , reason = #reason response
-      , headers = (name, value) :: headers
-      , body = #body response
-      }
+      ( ResponseHeaderDynArray.update
+          (headers, ResponseHeaderDynArray.bound headers + 1, (name, value))
+      ; response
+      )
 
   fun responseHasToken ({headers, ...}: response) name token =
-    List.exists
-      (fn (headerName, value) =>
-         String.map Char.toLower headerName = String.map Char.toLower name
-         andalso
-         List.exists (fn part => normalize part = token)
-           (String.fields (fn ch => ch = #",") value)) headers
-
-  fun sendAll socket vector =
     let
-      fun loop vec =
-        if Word8Vector.length vec = 0 then
+      val bound = ResponseHeaderDynArray.bound headers
+      fun loop i =
+        if i > bound then
+          false
+        else
+          let
+            val (headerName, value) = ResponseHeaderDynArray.sub (headers, i)
+          in
+            (String.map Char.toLower headerName = String.map Char.toLower name
+             andalso
+             List.exists (fn part => normalize part = token)
+               (String.fields (fn ch => ch = #",") value)) orelse loop (i + 1)
+          end
+    in
+      loop 0
+    end
+
+  fun sendAll socket slice =
+    let
+      fun loop slice =
+        if Word8VectorSlice.length slice = 0 then
           ()
         else
           let
-            val sent = Socket.sendVec (socket, Word8VectorSlice.full vec)
+            val sent = Socket.sendVec (socket, slice)
           in
-            if sent <= 0 then
-              raise ConnectionClosed
-            else
-              loop (Word8VectorSlice.vector
-                (Word8VectorSlice.slice (vec, sent, NONE)))
+            if sent <= 0 then raise ConnectionClosed
+            else loop (Word8VectorSlice.subslice (slice, sent, NONE))
           end
     in
-      loop vector
+      loop slice
+    end
+
+  fun sendAll socket slice =
+    let
+      fun loop slice =
+        if Word8VectorSlice.length slice = 0 then
+          ()
+        else
+          let
+            val sent = Socket.sendVec (socket, slice)
+          in
+            if sent <= 0 then raise ConnectionClosed
+            else loop (Word8VectorSlice.subslice (slice, sent, NONE))
+          end
+    in
+      loop slice
     end
 
   fun sendResponse (state as {socket, ...}: 'a t) (response: response) =
     let
       val {status, reason, headers, body} = response
-      val headers =
-        if responseHasHeader "Date" response then headers
-        else ("Date", httpDate ()) :: headers
-      val headers =
-        if responseHasHeader "Content-Length" response then
-          headers
+      val () =
+        if responseHasHeader "Date" response then
+          ()
         else
-          headers @ [("Content-Length", Int.toString (Word8Vector.length body))]
-      val head = Byte.stringToBytes
-        ("HTTP/1.1 " ^ Int.toString status ^ " " ^ reason ^ "\r\n"
-         ^
-         String.concat
-           (List.map (fn (name, value) => name ^ ": " ^ value ^ "\r\n") headers)
-         ^ "\r\n")
+          ResponseHeaderDynArray.update
+            ( headers
+            , ResponseHeaderDynArray.bound headers + 1
+            , ("Date", httpDate ())
+            )
+      val () =
+        if responseHasHeader "Content-Length" response then
+          ()
+        else
+          ResponseHeaderDynArray.update
+            ( headers
+            , ResponseHeaderDynArray.bound headers + 1
+            , ("Content-Length", Int.toString (Word8Vector.length body))
+            )
+      val bound = ResponseHeaderDynArray.bound headers
+      fun loop i =
+        if i > bound then
+          ()
+        else
+          let
+            val (name, value) = ResponseHeaderDynArray.sub (headers, i)
+          in
+            sendAll socket (Word8VectorSlice.full (Byte.stringToBytes
+              (name ^ ": " ^ value ^ "\r\n")));
+            loop (i + 1)
+          end
     in
-      sendAll socket head;
-      sendAll socket body
+      sendAll socket (Word8VectorSlice.full (Byte.stringToBytes
+        ("HTTP/1.1 " ^ Int.toString status ^ " " ^ reason ^ "\r\n")));
+      loop 0;
+      sendAll socket (Word8VectorSlice.full (Byte.stringToBytes "\r\n"));
+      sendAll socket (Word8VectorSlice.full body)
     end
 
   fun makeResponse status reason body : response =
-    {status = status, reason = reason, headers = [], body = body}
+    { status = status
+    , reason = reason
+    , headers = ResponseHeaderDynArray.array (8, ("", ""))
+    , body = body
+    }
 
   fun response200 body =
     makeResponse 200 "OK" body
