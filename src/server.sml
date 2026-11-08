@@ -27,8 +27,6 @@ struct
     , bodyLen: int ref
     }
 
-  datatype 'a result = Ok of 'a | Err of string
-
   type response =
     { status: int
     , reason: string
@@ -274,10 +272,6 @@ struct
         let
           val endPos = #offset span + #len span
           val (host, pos) = Parser.parseHost readBuffer span
-          val text = Span.toString readBuffer span
-          val hasEmptyPort =
-            String.size text > 0
-            andalso String.sub (text, String.size text - 1) = #":"
           fun validPort port =
             case port of
               NONE => true
@@ -290,25 +284,25 @@ struct
             SOME (hostName, port) =>
               if
                 String.size hostName > 0 andalso pos = endPos
-                andalso not hasEmptyPort andalso validPort port
-              then Ok (SOME (hostName, port))
-              else Err "malformed Host header"
-          | NONE => Err "malformed Host header"
+                andalso validPort port
+              then SOME (hostName, port)
+              else raise (BadRequest "malformed Host header")
+          | NONE => raise (BadRequest "malformed Host header")
         end
     in
       case version of
         Version.HTTP_1_0 =>
           (case getHeader state Headers.Host of
-             NONE => Ok NONE
+             NONE => NONE
            | SOME span => parse span)
       | Version.HTTP_1_1 =>
           (case headerCount state Headers.Host of
-             0 => Err "missing Host header"
+             0 => raise (BadRequest "missing Host header")
            | 1 =>
                (case getHeader state Headers.Host of
-                  NONE => Err "missing Host header"
+                  NONE => raise (BadRequest "missing Host header")
                 | SOME span => parse span)
-           | _ => Err "multiple Host headers")
+           | _ => raise (BadRequest "multiple Host headers"))
     end
 
   (* Reads exactly [n] bytes from the buffer/socket. *)
@@ -724,10 +718,7 @@ struct
                  case status of
                    Close => raise ConnectionClosed
                  | _ => ()
-               val () =
-                 case validateHost state (#version requestLine) of
-                   Ok _ => ()
-                 | Err message => raise (BadRequest message)
+               val () = ignore (validateHost state (#version requestLine))
                val headers = materializeHeaders state
                val body = readBody state
              in

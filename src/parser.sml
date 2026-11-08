@@ -269,7 +269,11 @@ struct
             end
       fun parseOptionalPort pos =
         if pos < endPos andalso peekCharUnsafe buffer pos = #":" then
-          ParseInt32.bounded buffer {startPos = pos + 1, endPos = endPos}
+          (* If ':' character exists, port must be parsable
+             otherwise the header is malformed *)
+          (case ParseInt32.bounded buffer {startPos = pos + 1, endPos = endPos} of
+             (SOME port, pos) => (SOME port, pos)
+           | (NONE, _) => raise (Error Malformed))
         else
           (NONE, pos)
     in
