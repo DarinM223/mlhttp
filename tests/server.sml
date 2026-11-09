@@ -83,6 +83,10 @@ fun withParsedRequest requestLine headerText k =
       k (state, line, status)
     end)
 
+fun withHeaderText extra k =
+  withParsedRequest "GET / HTTP/1.1\r\n"
+    ("Host: localhost\r\n" ^ extra ^ "\r\n") k
+
 val () =
   unitTests (* ----------------------------------------------- *)
     (title "Reads request line")
@@ -312,5 +316,562 @@ val () =
              { expect = true
              , actual = String.isPrefix "HTTP/1.1 400 Bad Request\r\n" response
              }
-         end))) $
-(*#showBasis "server_9.basis"*)
+         end))) (* ----------------------------------------------- *)
+    (title "Parses Range header")
+    (test (fn () =>
+       withHeaderText "Range: bytes=0-499,500-,-200\r\n" (fn (state, _, _) =>
+         let
+           val actual =
+             case Server.getRanges state of
+               NONE => []
+             | SOME ranges =>
+                 List.map
+                   (fn (first, last) => (Int64.toInt first, Int64.toInt last))
+                   ranges
+         in
+           thatEq (list (tuple2 (int, int)))
+             {expect = [(0, 499), (500, ~1), (~1, 200)], actual = actual}
+         end))) (* ----------------------------------------------- *)
+    (title "Rejects malformed Range header")
+    (test (fn () =>
+       withHeaderText "Range: bytes=not-a-range\r\n" (fn (state, _, _) =>
+         thatEq bool
+           {expect = false, actual = Option.isSome (Server.getRanges state)})))
+    (* ----------------------------------------------- *)
+    (title "Parses ETag header")
+    (test (fn () =>
+       withHeaderText "ETag: W/\"0815\"\r\n" (fn (state, _, _) =>
+         case Server.getETag state of
+           NONE => thatEq bool {expect = true, actual = false}
+         | SOME (weak, tag) =>
+             ( thatEq bool {expect = true, actual = weak}
+             ; thatEq string {expect = "0815", actual = tag}
+             )))) (* ----------------------------------------------- *)
+    (title "Parses If-Match and If-None-Match headers")
+    (test (fn () =>
+       withHeaderText "If-Match: \"abc\", W/\"def\"\r\nIf-None-Match: *\r\n"
+         (fn (state, _, _) =>
+            let
+              val (condition, tags) =
+                case Server.getIfMatch state of
+                  NONE => (Parser.Empty, [])
+                | SOME result => result
+              val (noneCondition, noneTags) =
+                case Server.getIfNoneMatch state of
+                  NONE => (Parser.Empty, [])
+                | SOME result => result
+            in
+              thatEq Parser.match_cond
+                {expect = Parser.Tags, actual = condition};
+              thatEq (list (tuple2 (bool, string)))
+                {expect = [(false, "abc"), (true, "def")], actual = tags};
+              thatEq Parser.match_cond
+                {expect = Parser.Any, actual = noneCondition};
+              thatEq int {expect = 0, actual = List.length noneTags}
+            end))) (* ----------------------------------------------- *)
+    (title "Parses If-Range header as ETag and date")
+    (test (fn () =>
+       let
+         val () = withHeaderText "If-Range: W/\"0815\"\r\n" (fn (state, _, _) =>
+           case Server.getIfRange state of
+             SOME (Parser.IfRangeETag (weak, tag)) =>
+               ( thatEq bool {expect = true, actual = weak}
+               ; thatEq string {expect = "0815", actual = tag}
+               )
+           | _ => thatEq bool {expect = true, actual = false})
+       in
+         withHeaderText "If-Range: Sun, 06 Nov 1994 08:49:37 GMT\r\n"
+           (fn (state, _, _) =>
+              case Server.getIfRange state of
+                SOME (Parser.IfRangeDate date) =>
+                  thatEq string
+                    { expect = "Sun Nov 06 08:49:37 1994"
+                    , actual = Date.toString date
+                    }
+              | _ => thatEq bool {expect = true, actual = false})
+       end)) (* ----------------------------------------------- *)
+    (title "Parses Last-Modified and conditional date headers")
+    (test (fn () =>
+       withHeaderText
+         ("Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n"
+          ^ "If-Modified-Since: Sun, 06 Nov 1994 08:49:37 GMT\r\n"
+          ^ "If-Unmodified-Since: Mon, 07 Nov 1994 08:49:37 GMT\r\n")
+         (fn (state, _, _) =>
+            let
+              fun dateString value =
+                case value of
+                  NONE => "<none>"
+                | SOME date => Date.toString date
+            in
+              thatEq string
+                { expect = "Sun Nov 06 08:49:37 1994"
+                , actual = dateString (Server.getLastModified state)
+                };
+              thatEq string
+                { expect = "Sun Nov 06 08:49:37 1994"
+                , actual = dateString (Server.getIfModifiedSince state)
+                };
+              thatEq string
+                { expect = "Mon Nov 07 08:49:37 1994"
+                , actual = dateString (Server.getIfUnmodifiedSince state)
+                }
+            end))) (* ----------------------------------------------- *)
+    (title "Parses Content-Type header")
+    (test (fn () =>
+       withHeaderText
+         "Content-Type: Text/HTML; Charset=UTF-8; boundary=\"a,b\"\r\n"
+         (fn (state, _, _) =>
+            case Server.getContentType state of
+              NONE => thatEq bool {expect = true, actual = false}
+            | SOME contentType =>
+                ( thatEq string
+                    { expect = "text/html"
+                    , actual =
+                        #mainType contentType ^ "/" ^ #subType contentType
+                    }
+                ; thatEq (list (tuple2 (string, string)))
+                    { expect = [("Charset", "UTF-8"), ("boundary", "a,b")]
+                    , actual = #parameters contentType
+                    }
+                )))) (* ----------------------------------------------- *)
+    (title "Parses Content-Range and unsatisfied Content-Range")
+    (test (fn () =>
+       let
+         val () =
+           withHeaderText "Content-Range: bytes 0-499/1234\r\n"
+             (fn (state, _, _) =>
+                case Server.getContentRange state of
+                  SOME (Parser.ContentRange range) =>
+                    ( thatEq int
+                        {expect = 0, actual = Int64.toInt (#first range)}
+                    ; thatEq int
+                        {expect = 499, actual = Int64.toInt (#last range)}
+                    ; thatEq string
+                        { expect = "1234"
+                        , actual =
+                            (case #total range of
+                               NONE => "<none>"
+                             | SOME total => Int64.toString total)
+                        }
+                    )
+                | _ => thatEq bool {expect = true, actual = false})
+       in
+         withHeaderText "Content-Range: bytes */1234\r\n" (fn (state, _, _) =>
+           case Server.getContentRange state of
+             SOME (Parser.UnsatisfiedContentRange range) =>
+               thatEq string
+                 {expect = "1234", actual = Int64.toString (#total range)}
+           | _ => thatEq bool {expect = true, actual = false})
+       end)) (* ----------------------------------------------- *)
+    (title "Parses Accept header with quality values")
+    (test (fn () =>
+       withHeaderText "Accept: text/html;q=0.8, application/json, */*\r\n"
+         (fn (state, _, _) =>
+            let
+              val actual =
+                List.map
+                  (fn range =>
+                     #mainType range ^ "/" ^ #subType range ^ ";"
+                     ^ Int.toString (#quality range)) (Server.getAccept state)
+            in
+              thatEq (list string)
+                { expect =
+                    ["text/html;800", "application/json;1000", "*/*;1000"]
+                , actual = actual
+                }
+            end))) (* ----------------------------------------------- *)
+    (title "Parses Accept-Encoding weighted tokens")
+    (test (fn () =>
+       withHeaderText "Accept-Encoding: gzip;q=1.0, br;q=0.5, *;q=0\r\n"
+         (fn (state, _, _) =>
+            let
+              val actual =
+                List.map
+                  (fn token =>
+                     #token token ^ ";" ^ Int.toString (#quality token))
+                  (Server.getAcceptEncoding state)
+            in
+              thatEq (list string)
+                {expect = ["gzip;1000", "br;500", "*;0"], actual = actual}
+            end))) (* ----------------------------------------------- *)
+    (title "Parses Cache-Control directives")
+    (test (fn () =>
+       withHeaderText
+         "Cache-Control: no-cache, max-age=3600, private=\"Set-Cookie\"\r\n"
+         (fn (state, _, _) =>
+            let
+              fun directiveString directive =
+                #name directive
+                ^
+                (case #value directive of
+                   NONE => ""
+                 | SOME value => "=" ^ value)
+            in
+              thatEq (list string)
+                { expect = ["no-cache", "max-age=3600", "private=Set-Cookie"]
+                , actual =
+                    List.map directiveString (Server.getCacheControl state)
+                }
+            end))) (* ----------------------------------------------- *)
+    (title "Parses Cookie header")
+    (test (fn () =>
+       withHeaderText "Cookie: foo=bar; baz=\"qux\"; empty=\r\n"
+         (fn (state, _, _) =>
+            let
+              val actual =
+                List.map (fn (name, value) => name ^ "=" ^ value)
+                  (Server.getCookies state)
+            in
+              thatEq (list string)
+                {expect = ["foo=bar", "baz=qux", "empty="], actual = actual}
+            end))) (* ----------------------------------------------- *)
+    (title "Parses Authorization header")
+    (test (fn () =>
+       withHeaderText "Authorization: Basic dXNlcjpwYXNz\r\n"
+         (fn (state, _, _) =>
+            case Server.getAuthorization state of
+              NONE => thatEq bool {expect = true, actual = false}
+            | SOME authorization =>
+                thatEq string
+                  { expect = "basic:dXNlcjpwYXNz"
+                  , actual =
+                      #scheme authorization ^ ":" ^ #credentials authorization
+                  }))) (* ----------------------------------------------- *)
+    (title "Parses Retry-After as seconds and date")
+    (test (fn () =>
+       let
+         val () = withHeaderText "Retry-After: 120\r\n" (fn (state, _, _) =>
+           case Server.getRetryAfter state of
+             SOME (Parser.RetryAfterSeconds seconds) =>
+               thatEq int {expect = 120, actual = seconds}
+           | _ => thatEq bool {expect = true, actual = false})
+       in
+         withHeaderText "Retry-After: Sun, 06 Nov 1994 08:49:37 GMT\r\n"
+           (fn (state, _, _) =>
+              case Server.getRetryAfter state of
+                SOME (Parser.RetryAfterDate date) =>
+                  thatEq string
+                    { expect = "Sun Nov 06 08:49:37 1994"
+                    , actual = Date.toString date
+                    }
+              | _ => thatEq bool {expect = true, actual = false})
+       end)) (* ----------------------------------------------- *)
+    (title "Parses token based headers")
+    (test (fn () =>
+       withHeaderText
+         ("Connection: keep-alive, Upgrade\r\n" ^ "Upgrade: h2c, websocket\r\n"
+          ^ "Vary: Accept, Accept-Encoding\r\n" ^ "Accept-Ranges: bytes\r\n")
+         (fn (state, _, _) =>
+            ( thatEq (list string)
+                { expect = ["keep-alive", "upgrade"]
+                , actual = Server.getConnectionTokens state
+                }
+            ; thatEq (list string)
+                { expect = ["h2c", "websocket"]
+                , actual = Server.getUpgradeTokens state
+                }
+            ; thatEq (list string)
+                { expect = ["accept", "accept-encoding"]
+                , actual = Server.getVaryTokens state
+                }
+            ; thatEq bool
+                {expect = true, actual = Server.acceptsByteRanges state}
+            )))) (* ----------------------------------------------- *)
+    (title "Parses Transfer-Encoding header")
+    (test (fn () =>
+       withHeaderText "Transfer-Encoding: gzip, chunked\r\n"
+         (fn (state, _, _) =>
+            let
+              val actual = List.map #token (Server.getTransferEncodings state)
+            in
+              thatEq (list string)
+                {expect = ["gzip", "chunked"], actual = actual}
+            end))) (* ----------------------------------------------- *)
+    (title "Parses Content-Length and rejects invalid values")
+    (test (fn () =>
+       let
+         val () = withHeaderText "Content-Length: 42\r\n" (fn (state, _, _) =>
+           thatEq (option int)
+             {expect = SOME 42, actual = Server.getContentLength state})
+       in
+         withHeaderText "Content-Length: nope\r\n" (fn (state, _, _) =>
+           thatEq bool
+             { expect = false
+             , actual = Option.isSome (Server.getContentLength state)
+             })
+       end)) (* ----------------------------------------------- *)
+    (title "Recognizes Expect: 100-continue")
+    (test (fn () =>
+       withHeaderText "Expect: 100-continue\r\n" (fn (state, _, _) =>
+         thatEq bool {expect = true, actual = Server.expectsContinue state})))
+    (* ----------------------------------------------- *)
+    (title "Resolves byte ranges against a body length")
+    (test (fn () =>
+       let
+         fun selectionString selection =
+           case selection of
+             Server.NoRanges => "none"
+           | Server.UnsatisfiableRange => "unsatisfiable"
+           | Server.Ranges ranges =>
+               String.concatWith ","
+                 (List.map
+                    (fn range =>
+                       Int.toString (#first range) ^ "-"
+                       ^ Int.toString (#last range)) ranges)
+       in
+         thatEq string
+           { expect = "0-9,90-99,90-99"
+           , actual = selectionString
+               (Server.resolveRanges 100 [(0, 9), (90, 200), (~1, 10)])
+           };
+         thatEq string
+           { expect = "unsatisfiable"
+           , actual = selectionString (Server.resolveRanges 100 [(100, 200)])
+           }
+       end)) (* ----------------------------------------------- *)
+    (title "Evaluates ETag and date preconditions")
+    (test (fn () =>
+       let
+         val () =
+           withHeaderText "If-None-Match: \"abc\"\r\n" (fn (state, _, _) =>
+             let
+               val result = Server.evaluatePreconditions state
+                 {etag = SOME {weak = false, tag = "abc"}, lastModified = NONE}
+             in
+               thatEq bool
+                 { expect = true
+                 , actual =
+                     (case result of
+                        Server.NotModified => true
+                      | _ => false)
+                 }
+             end)
+         val () = withHeaderText "If-Match: \"other\"\r\n" (fn (state, _, _) =>
+           let
+             val result = Server.evaluatePreconditions state
+               {etag = SOME {weak = false, tag = "abc"}, lastModified = NONE}
+           in
+             thatEq bool
+               { expect = true
+               , actual =
+                   (case result of
+                      Server.PreconditionFailed => true
+                    | _ => false)
+               }
+           end)
+       in
+         withHeaderText "If-Modified-Since: Sun, 06 Nov 1994 08:49:37 GMT\r\n"
+           (fn (state, _, _) =>
+              let
+                val date = Option.valOf (Server.getIfModifiedSince state)
+                val result =
+                  Server.evaluatePreconditions state
+                    {etag = NONE, lastModified = SOME date}
+              in
+                thatEq bool
+                  { expect = true
+                  , actual =
+                      (case result of
+                         Server.NotModified => true
+                       | _ => false)
+                  }
+              end)
+       end)) (* ----------------------------------------------- *)
+    (title "Returns 304 for a matching If-None-Match")
+    (test (fn () =>
+       setupSockets (fn (client, accepted) =>
+         let
+           val state = Server.init accepted
+           val _ = sendBytes client
+             ("GET / HTTP/1.1\r\nHost: localhost\r\n"
+              ^ "If-None-Match: \"abc\"\r\nConnection: close\r\n\r\n")
+           val () = Server.handleConnection state (fn _ =>
+             Server.addResponseHeader "ETag" "\"abc\""
+               (Server.response200 (Byte.stringToBytes "hello")))
+           val response = recvUntil client (fn response =>
+             contains "\r\n\r\n" response)
+         in
+           thatEq bool
+             { expect = true
+             , actual = String.isPrefix "HTTP/1.1 304 Not Modified\r\n" response
+             };
+           thatEq bool {expect = false, actual = contains "hello" response}
+         end))) (* ----------------------------------------------- *)
+    (title "Returns 206 for a single byte range")
+    (test (fn () =>
+       setupSockets (fn (client, accepted) =>
+         let
+           val state = Server.init accepted
+           val _ = sendBytes client
+             ("GET / HTTP/1.1\r\nHost: localhost\r\n"
+              ^ "Range: bytes=0-4\r\nConnection: close\r\n\r\n")
+           val () = Server.handleConnection state (fn _ =>
+             Server.response200 (Byte.stringToBytes "hello world"))
+           val response = recvUntil client (fn response =>
+             contains "hello" response)
+         in
+           thatEq bool
+             { expect = true
+             , actual =
+                 String.isPrefix "HTTP/1.1 206 Partial Content\r\n" response
+             };
+           thatEq bool
+             { expect = true
+             , actual = contains "Content-Range: bytes 0-4/11\r\n" response
+             };
+           thatEq bool
+             {expect = true, actual = contains "\r\n\r\nhello" response}
+         end))) (* ----------------------------------------------- *)
+    (title "Returns 416 for an unsatisfiable range")
+    (test (fn () =>
+       setupSockets (fn (client, accepted) =>
+         let
+           val state = Server.init accepted
+           val _ = sendBytes client
+             ("GET / HTTP/1.1\r\nHost: localhost\r\n"
+              ^ "Range: bytes=100-200\r\nConnection: close\r\n\r\n")
+           val () = Server.handleConnection state (fn _ =>
+             Server.response200 (Byte.stringToBytes "hello world"))
+           val response = recvUntil client (fn response =>
+             contains "Content-Range: bytes */11\r\n" response)
+         in
+           thatEq bool
+             { expect = true
+             , actual =
+                 String.isPrefix "HTTP/1.1 416 Range Not Satisfiable\r\n"
+                   response
+             };
+           thatEq bool
+             { expect = true
+             , actual = contains "Content-Range: bytes */11\r\n" response
+             }
+         end))) (* ----------------------------------------------- *)
+    (title "Ignores Range when If-Range does not match")
+    (test (fn () =>
+       setupSockets (fn (client, accepted) =>
+         let
+           val state = Server.init accepted
+           val _ = sendBytes client
+             ("GET / HTTP/1.1\r\nHost: localhost\r\n"
+              ^ "Range: bytes=0-4\r\nIf-Range: \"other\"\r\n"
+              ^ "Connection: close\r\n\r\n")
+           val () = Server.handleConnection state (fn _ =>
+             Server.addResponseHeader "ETag" "\"abc\""
+               (Server.response200 (Byte.stringToBytes "hello world")))
+           val response = recvUntil client (fn response =>
+             contains "hello world" response)
+         in
+           thatEq bool
+             { expect = true
+             , actual = String.isPrefix "HTTP/1.1 200 OK\r\n" response
+             };
+           thatEq bool {expect = true, actual = contains "hello world" response}
+         end))) (* ----------------------------------------------- *)
+    (title "Applies Range when If-Range matches")
+    (test (fn () =>
+       setupSockets (fn (client, accepted) =>
+         let
+           val state = Server.init accepted
+           val _ = sendBytes client
+             ("GET / HTTP/1.1\r\nHost: localhost\r\n"
+              ^ "Range: bytes=6-10\r\nIf-Range: \"abc\"\r\n"
+              ^ "Connection: close\r\n\r\n")
+           val () = Server.handleConnection state (fn _ =>
+             Server.addResponseHeader "ETag" "\"abc\""
+               (Server.response200 (Byte.stringToBytes "hello world")))
+           val response = recvUntil client (fn response =>
+             contains "world" response)
+         in
+           thatEq bool
+             { expect = true
+             , actual =
+                 String.isPrefix "HTTP/1.1 206 Partial Content\r\n" response
+             };
+           thatEq bool
+             { expect = true
+             , actual = contains "Content-Range: bytes 6-10/11\r\n" response
+             };
+           thatEq bool
+             {expect = true, actual = contains "\r\n\r\nworld" response}
+         end))) (* ----------------------------------------------- *)
+    (title "Returns 417 for an unsupported Expect header")
+    (test (fn () =>
+       setupSockets (fn (client, accepted) =>
+         let
+           val state = Server.init accepted
+           val called = ref false
+           val _ = sendBytes client
+             ("GET / HTTP/1.1\r\nHost: localhost\r\n"
+              ^ "Expect: something-else\r\nConnection: close\r\n\r\n")
+           val () = Server.handleConnection state (fn _ =>
+             (called := true; Server.response200 (Byte.stringToBytes "x")))
+           val response = recvUntil client (fn response =>
+             contains "417 Expectation Failed" response)
+         in
+           thatEq bool {expect = false, actual = !called};
+           thatEq bool
+             { expect = true
+             , actual = contains "417 Expectation Failed" response
+             }
+         end))) (* ----------------------------------------------- *)
+    (title "Returns 412 for a failing If-Match")
+    (test (fn () =>
+       setupSockets (fn (client, accepted) =>
+         let
+           val state = Server.init accepted
+           val _ = sendBytes client
+             ("GET / HTTP/1.1\r\nHost: localhost\r\n"
+              ^ "If-Match: \"other\"\r\nConnection: close\r\n\r\n")
+           val () = Server.handleConnection state (fn _ =>
+             Server.addResponseHeader "ETag" "\"abc\""
+               (Server.response200 (Byte.stringToBytes "hello")))
+           val response = recvUntil client (fn response =>
+             contains "\r\n\r\n" response)
+         in
+           thatEq bool
+             { expect = true
+             , actual =
+                 String.isPrefix "HTTP/1.1 412 Precondition Failed\r\n" response
+             };
+           thatEq bool {expect = false, actual = contains "hello" response}
+         end))) (* ----------------------------------------------- *)
+    (title "Returns multipart body for multiple byte ranges")
+    (test (fn () =>
+       setupSockets (fn (client, accepted) =>
+         let
+           val state = Server.init accepted
+           val _ = sendBytes client
+             ("GET / HTTP/1.1\r\nHost: localhost\r\n"
+              ^ "Range: bytes=0-4,6-10\r\nConnection: close\r\n\r\n")
+           val () = Server.handleConnection state (fn _ =>
+             Server.response200 (Byte.stringToBytes "hello world"))
+           val response = recvUntil client (fn response =>
+             contains "Content-Range: bytes 6-10/11" response)
+         in
+           thatEq bool
+             { expect = true
+             , actual =
+                 String.isPrefix "HTTP/1.1 206 Partial Content\r\n" response
+             };
+           thatEq bool
+             { expect = true
+             , actual =
+                 contains
+                   ("multipart/byteranges; boundary=mlhttp-byteranges-boundary")
+                   response
+             };
+           thatEq bool
+             {expect = true, actual = contains "\r\n\r\nhello\r\n" response}
+         end))) (* ----------------------------------------------- *)
+    (title "Suppresses response body for HEAD requests")
+    (test (fn () =>
+       let
+         val response = Server.suppressBodyForHead Method.HEAD
+           (Server.response200 (Byte.stringToBytes "hello"))
+       in
+         thatEq int {expect = 0, actual = Word8Vector.length (#body response)};
+         thatEq (option string)
+           { expect = SOME "5"
+           , actual = Server.responseHeader "Content-Length" response
+           }
+       end)) $
