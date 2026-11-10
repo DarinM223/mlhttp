@@ -673,106 +673,10 @@ struct
         | _ => parseRFC850Date buffer span
   end
 
-  (* --------------------------------------------------------------------- *)
-  (* Higher level parsers for common HTTP header values.  These operate on  *)
-  (* a header's value span and are intentionally independent of the server  *)
-  (* socket buffering.                                                     *)
-  (* --------------------------------------------------------------------- *)
-
-  fun spanEnd ({offset, len}: Span.t) = offset + len
-
-  fun isSpaceAt buffer pos =
-    Char.isSpace (peekCharUnsafe buffer pos)
-
-  fun trimSpan buffer (span as {offset, len}: Span.t) =
-    let
-      val stop = ref (offset + len)
-      val start = ref offset
-    in
-      while !start < !stop andalso isSpaceAt buffer (!start) do
-        start := !start + 1;
-      while !stop > !start andalso isSpaceAt buffer (!stop - 1) do
-        stop := !stop - 1;
-      {offset = !start, len = !stop - !start}
-    end
-
-  fun spanEqualIgnoreCase buffer (span: Span.t) (s: string) =
-    #len span = String.size s
-    andalso
-    let
-      val i = ref 0
-      val equal = ref true
-    in
-      while !equal andalso !i < #len span do
-        (if
-           Char.toLower (peekCharUnsafe buffer (#offset span + !i))
-           = Char.toLower (String.sub (s, !i))
-         then i := !i + 1
-         else equal := false);
-      !equal
-    end
-
-  fun spanIsStar buffer (span: Span.t) =
-    #len span = 1 andalso peekCharUnsafe buffer (#offset span) = #"*"
-
-  fun indexOfChar buffer (span: Span.t) (ch: char) =
-    let
-      val endPos = spanEnd span
-      val i = ref (#offset span)
-    in
-      while !i < endPos andalso peekCharUnsafe buffer (!i) <> ch do i := !i + 1;
-      if !i < endPos then !i else ~1
-    end
-
-  (* Splits on [delim], ignoring delimiters inside quoted strings. *)
-  fun splitTopLevelSpans (delim: char) buffer (span: Span.t) =
-    let
-      val startPos = #offset span
-      val endPos = startPos + #len span
-      val result = ref []
-      val start = ref startPos
-      val inQuotes = ref false
-      val escaped = ref false
-      val i = ref startPos
-    in
-      while !i < endPos do
-        let
-          val c = peekCharUnsafe buffer (!i)
-        in
-          ( if !escaped then
-              escaped := false
-            else if !inQuotes andalso c = #"\\" then
-              escaped := true
-            else if c = #"\"" then
-              inQuotes := not (!inQuotes)
-            else if c = delim andalso not (!inQuotes) then
-              ( result := {offset = !start, len = !i - !start} :: !result
-              ; start := !i + 1
-              )
-            else
-              ()
-          ; i := !i + 1
-          )
-        end;
-      result := {offset = !start, len = endPos - !start} :: !result;
-      List.rev (!result)
-    end
-
-  fun unquoteSpan buffer (span as {offset, len}: Span.t) =
-    if
-      len >= 2 andalso peekCharUnsafe buffer offset = #"\""
-      andalso peekCharUnsafe buffer (offset + len - 1) = #"\""
-    then {offset = offset + 1, len = len - 2}
-    else span
-
-  fun nonEmptySpans delim buffer span =
-    List.filter (fn part => #len (trimSpan buffer part) > 0)
-      (splitTopLevelSpans delim buffer span)
-
   (* Parses an RFC 7231 qvalue into thousandths (0..1000). *)
   fun parseQValue buffer (span: Span.t) =
     let
-      val {offset, len} = trimSpan buffer span
+      val {offset, len} = Span.trim buffer span
       val endPos = offset + len
       fun isDigitAt i =
         let val d = peekByteUnsafe buffer i
@@ -845,26 +749,26 @@ struct
 
   fun parameterNameSpan buffer (span: Span.t) =
     let
-      val part = trimSpan buffer span
-      val equals = indexOfChar buffer part #"="
-      val nameEnd = if equals < 0 then spanEnd part else equals
+      val part = Span.trim buffer span
+      val equals = Span.indexOf buffer part (Byte.charToByte #"=")
+      val nameEnd = if equals < 0 then Span.endPos part else equals
     in
-      trimSpan buffer {offset = #offset part, len = nameEnd - #offset part}
+      Span.trim buffer {offset = #offset part, len = nameEnd - #offset part}
     end
 
   fun parameterValueSpan buffer (span: Span.t) =
     let
-      val part = trimSpan buffer span
-      val equals = indexOfChar buffer part #"="
+      val part = Span.trim buffer span
+      val equals = Span.indexOf buffer part (Byte.charToByte #"=")
     in
       if equals < 0 then
         NONE
       else
         let
-          val value = trimSpan buffer
-            {offset = equals + 1, len = spanEnd part - (equals + 1)}
+          val value = Span.trim buffer
+            {offset = equals + 1, len = Span.endPos part - (equals + 1)}
         in
-          SOME (unquoteSpan buffer value)
+          SOME (Span.unquote buffer value)
         end
     end
 
@@ -891,7 +795,9 @@ struct
             let
               val name = parameterNameSpan buffer part
             in
-              if #len name > 0 andalso spanEqualIgnoreCase buffer name "q" then
+              if
+                #len name > 0 andalso Span.equalStringIgnoreCase buffer name "q"
+              then
                 (case parameterValueSpan buffer part of
                    SOME value =>
                      (case parseQValue buffer value of
@@ -914,14 +820,14 @@ struct
 
   fun parseMediaType buffer (span: Span.t) =
     let
-      val text = trimSpan buffer span
+      val text = Span.trim buffer span
       val startPos = #offset text
-      val endPos = spanEnd text
+      val endPos = Span.endPos text
       val slash = ref startPos
       val () =
         while !slash < endPos andalso peekCharUnsafe buffer (!slash) <> #"/" do
           slash := !slash + 1
-      val mainTypeSpan = trimSpan buffer
+      val mainTypeSpan = Span.trim buffer
         {offset = startPos, len = !slash - startPos}
       val () = Span.toLower buffer mainTypeSpan
       val subTypeSpan =
@@ -929,7 +835,7 @@ struct
           Span.empty
         else
           let
-            val span = trimSpan buffer
+            val span = Span.trim buffer
               {offset = !slash + 1, len = endPos - (!slash + 1)}
             val () = Span.toLower buffer span
           in
@@ -946,7 +852,7 @@ struct
 
   fun parseMediaRange buffer (span: Span.t) =
     let
-      val pieces = splitTopLevelSpans #";" buffer span
+      val pieces = Span.splitTopLevelSpans #";" buffer span
       val (mainType, subType) = parseMediaType buffer (hd pieces)
       val parameters = parseParameters buffer (tl pieces)
       val quality = findQuality buffer (tl pieces)
@@ -959,15 +865,15 @@ struct
     end
 
   fun parseAccept buffer (span: Span.t) =
-    List.map (parseMediaRange buffer) (nonEmptySpans #"," buffer span)
+    List.map (parseMediaRange buffer) (Span.nonEmptySpans #"," buffer span)
 
   type weighted_token =
     {token: string, parameters: (string * string) list, quality: int}
 
   fun parseWeightedToken buffer (span: Span.t) =
     let
-      val pieces = splitTopLevelSpans #";" buffer span
-      val tokenSpan = trimSpan buffer (hd pieces)
+      val pieces = Span.splitTopLevelSpans #";" buffer span
+      val tokenSpan = Span.trim buffer (hd pieces)
       val () = Span.toLower buffer tokenSpan
       val parameters = parseParameters buffer (tl pieces)
       val quality = findQuality buffer (tl pieces)
@@ -982,26 +888,26 @@ struct
     end
 
   fun parseWeightedTokens buffer (span: Span.t) =
-    List.map (parseWeightedToken buffer) (nonEmptySpans #"," buffer span)
+    List.map (parseWeightedToken buffer) (Span.nonEmptySpans #"," buffer span)
 
   fun parseTokenList buffer (span: Span.t) =
     List.map
       (fn part =>
          let
-           val part = trimSpan buffer part
+           val part = Span.trim buffer part
            val () = Span.toLower buffer part
          in
            Span.toString buffer part
-         end) (nonEmptySpans #"," buffer span)
+         end) (Span.nonEmptySpans #"," buffer span)
 
   type cache_directive = {name: string, value: string option}
 
   fun parseCacheDirective buffer (span: Span.t) =
     let
-      val part = trimSpan buffer span
-      val equals = indexOfChar buffer part #"="
-      val nameEnd = if equals < 0 then spanEnd part else equals
-      val name = trimSpan buffer
+      val part = Span.trim buffer span
+      val equals = Span.indexOf buffer part (Byte.charToByte #"=")
+      val nameEnd = if equals < 0 then Span.endPos part else equals
+      val name = Span.trim buffer
         {offset = #offset part, len = nameEnd - #offset part}
     in
       if #len name = 0 then
@@ -1017,9 +923,11 @@ struct
                   NONE
                 else
                   let
-                    val value = trimSpan buffer
-                      {offset = equals + 1, len = spanEnd part - (equals + 1)}
-                    val value = unquoteSpan buffer value
+                    val value = Span.trim buffer
+                      { offset = equals + 1
+                      , len = Span.endPos part - (equals + 1)
+                      }
+                    val value = Span.unquote buffer value
                   in
                     SOME (Span.toString buffer value)
                   end
@@ -1029,14 +937,14 @@ struct
 
   fun parseCacheControl buffer (span: Span.t) =
     List.mapPartial (parseCacheDirective buffer)
-      (nonEmptySpans #"," buffer span)
+      (Span.nonEmptySpans #"," buffer span)
 
   type content_type =
     {mainType: string, subType: string, parameters: (string * string) list}
 
   fun parseContentType buffer (span: Span.t) =
     let
-      val pieces = splitTopLevelSpans #";" buffer span
+      val pieces = Span.splitTopLevelSpans #";" buffer span
       val (mainType, subType) = parseMediaType buffer (hd pieces)
     in
       { mainType = mainType
@@ -1051,7 +959,7 @@ struct
 
   fun parseInt64Span buffer (span: Span.t) =
     let
-      val {offset, len} = trimSpan buffer span
+      val {offset, len} = Span.trim buffer span
       val endPos = offset + len
     in
       case ParseInt64.bounded buffer {startPos = offset, endPos = endPos} of
@@ -1064,28 +972,31 @@ struct
   fun parseContentRange buffer (span: Span.t) =
     let
       val parts = List.filter (fn part => #len part > 0)
-        (splitTopLevelSpans #" " buffer span)
+        (Span.splitTopLevelSpans #" " buffer span)
     in
       case parts of
         [unit, range] =>
-          if not (spanEqualIgnoreCase buffer (trimSpan buffer unit) "bytes") then
+          if
+            not
+              (Span.equalStringIgnoreCase buffer (Span.trim buffer unit) "bytes")
+          then
             raise (Error InvalidTarget)
           else
-            (case splitTopLevelSpans #"/" buffer range of
+            (case Span.splitTopLevelSpans #"/" buffer range of
                [rangePart, totalPart] =>
                  let
-                   val rangePart = trimSpan buffer rangePart
-                   val totalPart = trimSpan buffer totalPart
+                   val rangePart = Span.trim buffer rangePart
+                   val totalPart = Span.trim buffer totalPart
                    val total =
-                     if spanIsStar buffer totalPart then NONE
+                     if Span.isStar buffer totalPart then NONE
                      else SOME (parseInt64Span buffer totalPart)
                  in
-                   if spanIsStar buffer rangePart then
+                   if Span.isStar buffer rangePart then
                      (case total of
                         SOME total => UnsatisfiedContentRange {total = total}
                       | NONE => raise (Error InvalidTarget))
                    else
-                     (case splitTopLevelSpans #"-" buffer rangePart of
+                     (case Span.splitTopLevelSpans #"-" buffer rangePart of
                         [first, last] =>
                           let
                             val first = parseInt64Span buffer first
@@ -1107,7 +1018,7 @@ struct
 
   fun parseIfRange buffer (span: Span.t) =
     let
-      val text = trimSpan buffer span
+      val text = Span.trim buffer span
       val startPos = #offset text
       val isETag =
         (#len text >= 1 andalso peekCharUnsafe buffer startPos = #"\"")
@@ -1127,15 +1038,18 @@ struct
 
   fun parseAuthorization buffer (span: Span.t) =
     let
-      val text = trimSpan buffer span
-      val endPos = spanEnd text
+      val text = Span.trim buffer span
+      val endPos = Span.endPos text
       val pos = ref (#offset text)
       val () =
-        while !pos < endPos andalso not (isSpaceAt buffer (!pos)) do
-          pos := !pos + 1
-      val schemeSpan = trimSpan buffer
+        while
+          !pos < endPos
+          andalso not (Char.isSpace (peekCharUnsafe buffer (!pos)))
+        do pos := !pos + 1
+      val schemeSpan = Span.trim buffer
         {offset = #offset text, len = !pos - #offset text}
-      val credentialsSpan = trimSpan buffer {offset = !pos, len = endPos - !pos}
+      val credentialsSpan = Span.trim buffer
+        {offset = !pos, len = endPos - !pos}
     in
       if #len schemeSpan = 0 then
         raise (Error InvalidTarget)
@@ -1151,32 +1065,33 @@ struct
 
   fun parseCookiePair buffer (span: Span.t) =
     let
-      val part = trimSpan buffer span
-      val equals = indexOfChar buffer part #"="
-      val nameEnd = if equals < 0 then spanEnd part else equals
-      val name = trimSpan buffer
+      val part = Span.trim buffer span
+      val equals = Span.indexOf buffer part (Byte.charToByte #"=")
+      val nameEnd = if equals < 0 then Span.endPos part else equals
+      val name = Span.trim buffer
         {offset = #offset part, len = nameEnd - #offset part}
     in
       if #len name = 0 orelse equals < 0 then
         NONE
       else
         let
-          val value = trimSpan buffer
-            {offset = equals + 1, len = spanEnd part - (equals + 1)}
-          val value = unquoteSpan buffer value
+          val value = Span.trim buffer
+            {offset = equals + 1, len = Span.endPos part - (equals + 1)}
+          val value = Span.unquote buffer value
         in
           SOME (Span.toString buffer name, Span.toString buffer value)
         end
     end
 
   fun parseCookies buffer (span: Span.t) =
-    List.mapPartial (parseCookiePair buffer) (nonEmptySpans #";" buffer span)
+    List.mapPartial (parseCookiePair buffer)
+      (Span.nonEmptySpans #";" buffer span)
 
   datatype retry_after = RetryAfterSeconds of int | RetryAfterDate of Date.date
 
   fun parseIntSpan buffer (span: Span.t) =
     let
-      val {offset, len} = trimSpan buffer span
+      val {offset, len} = Span.trim buffer span
       val endPos = offset + len
       val negative =
         len > 0
@@ -1213,7 +1128,7 @@ struct
 
   fun parseRetryAfter buffer (span: Span.t) =
     let
-      val text = trimSpan buffer span
+      val text = Span.trim buffer span
     in
       case parseIntSpan buffer text of
         SOME n =>
