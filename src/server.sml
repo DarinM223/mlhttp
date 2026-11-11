@@ -5,7 +5,7 @@ structure HeaderDynarray = DynamicArrayFn(HeaderArray)
 structure ResponseHeaderArray = MonoArrayFn(type elem = string * string)
 structure ResponseHeaderDynArray = DynamicArrayFn(ResponseHeaderArray)
 
-structure Server =
+functor ServerFn(Socket: SOCKET) =
 struct
   val chunkSize = 1024
   val bufferSize = chunkSize * 4
