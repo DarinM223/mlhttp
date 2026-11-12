@@ -151,8 +151,6 @@ struct
   fun nonEmptySpans delim buffer span =
     List.filter (fn part => #len (trim buffer part) > 0)
       (splitTopLevelSpans delim buffer span)
-
-(*#showBasis "utils_95.basis"*)
 end
 
 structure BufferUtils =

@@ -5,7 +5,16 @@ structure HeaderDynarray = DynamicArrayFn(HeaderArray)
 structure ResponseHeaderArray = MonoArrayFn(type elem = string * string)
 structure ResponseHeaderDynArray = DynamicArrayFn(ResponseHeaderArray)
 
-functor ServerFn(Socket: SOCKET) =
+signature TRANSPORT =
+sig
+  type 'a sock
+
+  val recvArr: 'a sock * Word8ArraySlice.slice -> int
+  val sendVec: 'a sock * Word8VectorSlice.slice -> int
+  val close: 'a sock -> unit
+end
+
+functor TransportServerFn(Transport: TRANSPORT) =
 struct
   val chunkSize = 1024
   val bufferSize = chunkSize * 4
@@ -21,7 +30,7 @@ struct
   exception UnsupportedExpectation
 
   type 'a t =
-    { socket: ('a, Socket.active Socket.stream) Socket.sock
+    { socket: 'a Transport.sock
     , readBuffer: Word8Array.array
     , writeBuffer: Word8Array.array
     , headers: HeaderDynarray.array
@@ -46,7 +55,7 @@ struct
     , body: Word8Vector.vector
     }
 
-  fun init (socket: ('a, Socket.active Socket.stream) Socket.sock) : 'a t =
+  fun init (socket: 'a Transport.sock) : 'a t =
     { socket = socket
     , readBuffer = Unsafe.Word8Array.create bufferSize
     , writeBuffer = Unsafe.Word8Array.create bufferSize
@@ -73,7 +82,7 @@ struct
   fun readChunk ({socket, readBuffer, readLength, ...}: 'a t) =
     let
       val slice = Word8ArraySlice.slice (readBuffer, !readLength, NONE)
-      val n = Socket.recvArr (socket, slice)
+      val n = Transport.recvArr (socket, slice)
       val span = {offset = !readLength, len = n}
       val () = readLength := !readLength + n
     in
@@ -1309,23 +1318,7 @@ struct
           ()
         else
           let
-            val sent = Socket.sendVec (socket, slice)
-          in
-            if sent <= 0 then raise ConnectionClosed
-            else loop (Word8VectorSlice.subslice (slice, sent, NONE))
-          end
-    in
-      loop slice
-    end
-
-  fun sendAll socket slice =
-    let
-      fun loop slice =
-        if Word8VectorSlice.length slice = 0 then
-          ()
-        else
-          let
-            val sent = Socket.sendVec (socket, slice)
+            val sent = Transport.sendVec (socket, slice)
           in
             if sent <= 0 then raise ConnectionClosed
             else loop (Word8VectorSlice.subslice (slice, sent, NONE))
@@ -1556,4 +1549,29 @@ struct
     in
       loop ()
     end
+end
+
+(* Compatibility wrapper for the ordinary socket case. *)
+functor ServerFn(Socket: SOCKET) =
+struct
+  structure Transport =
+  struct
+    type 'a sock = ('a, Socket.active Socket.stream) Socket.sock
+
+    fun recvArr (socket, slice) = Socket.recvArr (socket, slice)
+    fun sendVec (socket, slice) = Socket.sendVec (socket, slice)
+    fun close socket = Socket.close socket
+  end
+
+  structure Server = TransportServerFn(Transport)
+  open Server
+end
+
+structure SocketTransport =
+struct
+  type 'a sock = ('a, Socket.active Socket.stream) Socket.sock
+
+  fun recvArr (socket, slice) = Socket.recvArr (socket, slice)
+  fun sendVec (socket, slice) = Socket.sendVec (socket, slice)
+  fun close socket = Socket.close socket
 end

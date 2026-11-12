@@ -1,4 +1,7 @@
-mlton -const 'Exn.keepHistory true' tests/tests.mlb
+mlton -const 'Exn.keepHistory true' \
+    -link-opt -lssl \
+    -link-opt -lcrypto \
+    tests/tests.mlb
 if [ $? -ne 0 ]; then
     echo "compilation failed"
     exit 1

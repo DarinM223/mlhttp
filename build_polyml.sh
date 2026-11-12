@@ -75,7 +75,7 @@ PolyML.SaveState.saveState "save" );
 *)
 EOL
 
-mlton -stop f mlhttp.mlb \
+mlton -stop f mlhttp-portable.mlb \
     | grep -v ".mlb" \
     | grep -v "/lib/mlton/sml/basis/" \
     | grep -v "/lib/mlton/targets/" \

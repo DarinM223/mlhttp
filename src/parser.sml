@@ -1135,6 +1135,4 @@ struct
           if n < 0 then raise (Error InvalidTarget) else RetryAfterSeconds n
       | NONE => RetryAfterDate (#1 (parseDate buffer text))
     end
-
-(*#showBasis "parser_643.basis"*)
 end
