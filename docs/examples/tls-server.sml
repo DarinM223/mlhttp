@@ -7,6 +7,9 @@ val () = Socket.Ctl.setREUSEADDR (listener, true)
 val () = Socket.bind (listener, address)
 val () = Socket.listen (listener, 16)
 
+structure TLS = TlsFn (OpenSSL)
+open TLS
+
 val context = OpenSSL.newContext
   { method = OpenSSL.Server
   , certificate = SOME "server.crt"

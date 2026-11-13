@@ -5,7 +5,7 @@
    operate on a connection-local scratch buffer so the rest of the server can
    keep working with its fixed, reusable read/write buffers. *)
 
-structure OpenSSL =
+structure OpenSSL: OPENSSL =
 struct
   type ptr = MLton.Pointer.t
   type ctx = ptr

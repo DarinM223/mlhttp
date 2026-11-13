@@ -18,18 +18,28 @@ can therefore run over:
 
 ## Requirements
 
-The plain HTTP server needs MLton and the SML basis plus `smlnj-lib`.
+The plain HTTP server needs an SML basis with `smlnj-lib` (the repository's
+build files target MLton, and `build_polyml.sh` generates a Poly/ML script).
 TLS support additionally needs:
 
-- MLton's C FFI
+- MLton's C FFI or Poly/ML's `Foreign` FFI
 - OpenSSL development headers and libraries (`libssl`, `libcrypto`)
 
 On Debian/Ubuntu systems the OpenSSL development package is usually installed
 as `libssl-dev`.
 
-TLS is MLton-only because the OpenSSL bindings use MLton's `_import` FFI.
-`mlhttp-portable.mlb` contains the same server without the TLS modules for
-other SML compilers.
+The MLton bindings are available as the `OpenSSL` structure. The Poly/ML
+bindings are an `OpenSSL` functor that takes the path to the OpenSSL shared
+library. `TlsFn` is a functor over either implementation:
+
+```sml
+structure OpenSSL =
+  OpenSSLFn (val libraryPath = "/usr/lib/x86_64-linux-gnu/libssl.so.3")
+structure TLS = TlsFn (OpenSSL)
+open TLS
+```
+
+`mlhttp-portable.mlb` contains the same server without the TLS modules.
 
 ## Building
 
@@ -46,6 +56,10 @@ mlton -link-opt -lssl -link-opt -lcrypto your-program.mlb
 ```
 
 The repository's `test.sh` uses these same linker options.
+
+For Poly/ML, `build_polyml.sh` generates `build.sml`, and `test_polyml.sh`
+builds the library and runs the TLS tests against the system OpenSSL shared
+library.
 
 If you do not need TLS, use `mlhttp-portable.mlb` and omit the OpenSSL linker
 options.

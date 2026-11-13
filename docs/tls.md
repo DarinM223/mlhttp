@@ -1,18 +1,38 @@
 # Using TLS
 
-TLS support uses OpenSSL through MLton's C FFI. The OpenSSL bindings live in
-`src/openssl.mlton.sml`, and the TLS transport/server wrapper lives in `src/tls.sml`.
+TLS support uses OpenSSL through either MLton's C FFI or Poly/ML's `Foreign`
+FFI. The shared OpenSSL API is described by `src/openssl.sig`, with
+implementations in `src/openssl.mlton.sml` and `src/openssl.polyml.sml`. The
+TLS transport/server wrapper lives in `src/tls.sml`.
 
-Because the bindings use MLton's `_import`, TLS is available only when
-compiling with MLton. The non-TLS `mlhttp-portable.mlb` file can be used with
-other SML compilers.
+The MLton implementation provides a structure named `OpenSSL`. The Poly/ML
+implementation is a functor named `OpenSSL` that takes the path to the OpenSSL
+shared library. `TlsFn` is a functor over either implementation:
+
+```sml
+structure TLS = TlsFn (OpenSSL)
+open TLS
+```
+
+The non-TLS `mlhttp-portable.mlb` file can be used when OpenSSL/TLS support is
+not needed.
 
 ## Linking OpenSSL
 
-TLS programs must link `libssl` and `libcrypto`:
+MLton programs must link `libssl` and `libcrypto`:
 
 ```sh
 mlton -link-opt -lssl -link-opt -lcrypto -output tls-server docs/examples/tls-server.mlb
+```
+
+Poly/ML loads the shared library at run time, so no linker options are needed.
+Instantiate the bindings with the library path:
+
+```sml
+structure OpenSSL =
+  OpenSSLFn (val libraryPath = "/usr/lib/x86_64-linux-gnu/libssl.so.3")
+structure TLS = TlsFn (OpenSSL)
+open TLS
 ```
 
 Make sure the OpenSSL development files are installed. On Debian/Ubuntu:
@@ -43,6 +63,9 @@ A server context holds the certificate, private key, and verification policy.
 It can be reused for many connections:
 
 ```sml
+structure TLS = TlsFn (OpenSSL)
+open TLS
+
 val context = OpenSSL.newContext
   { method = OpenSSL.Server
   , certificate = SOME "server.crt"
@@ -92,6 +115,9 @@ val listener = INetSock.TCP.socket ()
 val () = Socket.Ctl.setREUSEADDR (listener, true)
 val () = Socket.bind (listener, address)
 val () = Socket.listen (listener, 16)
+
+structure TLS = TlsFn (OpenSSL)
+open TLS
 
 val context = OpenSSL.newContext
   { method = OpenSSL.Server
@@ -236,8 +262,9 @@ whole response.
 
 ## Notes and limitations
 
-- The TLS modules are MLton-only. Use `mlhttp-portable.mlb` when building with
-  another SML implementation.
+- OpenSSL must be available at build time for MLton and at run time for
+  Poly/ML. Poly/ML programs load the library path passed to the `OpenSSL`
+  functor. Use `mlhttp-portable.mlb` when building without TLS support.
 - Handshakes are blocking. Accept and handshake one connection at a time, or
   hand accepted sockets to threads/processes for concurrency.
 - The bindings currently expose the core server/client operations only. There

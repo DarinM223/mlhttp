@@ -4,3 +4,4 @@ headergen
 lib/
 tests/tests
 *.basis
+build.sml

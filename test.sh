@@ -7,3 +7,7 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 ./tests/tests
+
+if command -v poly >/dev/null 2>&1; then
+    ./test_polyml.sh
+fi
