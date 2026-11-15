@@ -14,8 +14,12 @@ sig
   val close: 'a sock -> unit
 end
 
-functor TransportServerFn(Transport: TRANSPORT) =
+functor TransportServerFn(Transport: TRANSPORT) :>
+  SERVER
+  where type 'a sock = 'a Transport.sock =
 struct
+  type 'a sock = 'a Transport.sock
+
   val chunkSize = 1024
   val bufferSize = chunkSize * 4
 
@@ -1009,6 +1013,8 @@ struct
     in
       loop 0
     end
+
+  fun responseBody ({body, ...}: response) = body
 
   fun setResponseHeader name value
     (response as {status, reason, headers, body}: response) =

@@ -131,7 +131,19 @@ val () =
            thatEq Server.request_status
              {expect = Server.Continue, actual = status};
            thatEq int
-             {expect = 7, actual = HeaderDynarray.bound (#headers state) + 1}
+             { expect = 7
+             , actual =
+                 List.foldl
+                   (fn (name, count) => count + Server.headerCount state name) 0
+                   [ Headers.Host
+                   , Headers.User_Agent
+                   , Headers.Accept
+                   , Headers.Accept_Language
+                   , Headers.Accept_Encoding
+                   , Headers.Connection
+                   , Headers.If_None_Match
+                   ]
+             }
          end))) (* ----------------------------------------------- *)
     (title "Accepts HTTP/1.1 Host header with port")
     (test (fn () =>
@@ -869,7 +881,10 @@ val () =
          val response = Server.suppressBodyForHead Method.HEAD
            (Server.response200 (Byte.stringToBytes "hello"))
        in
-         thatEq int {expect = 0, actual = Word8Vector.length (#body response)};
+         thatEq int
+           { expect = 0
+           , actual = Word8Vector.length (Server.responseBody response)
+           };
          thatEq (option string)
            { expect = SOME "5"
            , actual = Server.responseHeader "Content-Length" response
