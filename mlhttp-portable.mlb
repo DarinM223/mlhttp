@@ -4,6 +4,7 @@ $(SML_LIB)/basis/mlton.mlb
 $(SML_LIB)/basis/unsafe.mlb
 $(SML_LIB)/smlnj-lib/Util/smlnj-lib.mlb
 src/utils.sml
+src/radix.sml
 src/http.sml
 src/header-names.sml
 src/parser.sml
