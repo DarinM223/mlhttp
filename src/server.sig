@@ -36,6 +36,8 @@ sig
   (* Connection handling. *)
   val init: 'a sock -> 'a t
   val handleConnection: 'a t -> (request -> response) -> unit
+  val handleConnectionRouter: 'a t -> (request, response) Router.t -> unit
+  val routeRequest: (request, response) Router.t -> request -> response
   val sendResponse: 'a t -> response -> unit
 
   (* Lower-level request parsing. *)

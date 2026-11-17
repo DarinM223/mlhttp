@@ -7,4 +7,5 @@ tests.sml
 generics.sml
 simple.sml
 radix.sml
+router.sml
 server.sml

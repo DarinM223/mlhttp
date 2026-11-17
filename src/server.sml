@@ -28,6 +28,8 @@ struct
   val comma = 0w44
 
   val emptyBody = Word8Vector.fromList []
+  val notFoundBody = Byte.stringToBytes "Not Found\n"
+  val methodNotAllowedBody = Byte.stringToBytes "Method Not Allowed\n"
 
   exception ConnectionClosed
   exception BadRequest of string
@@ -1555,6 +1557,116 @@ struct
     in
       loop ()
     end
+
+  (* --------------------------------------------------------------------- *)
+  (* Router dispatch.                                                       *)
+  (* --------------------------------------------------------------------- *)
+
+  val routerMethods = Array.fromList
+    [ Method.GET
+    , Method.HEAD
+    , Method.POST
+    , Method.PUT
+    , Method.DELETE
+    , Method.CONNECT
+    , Method.OPTIONS
+    , Method.TRACE
+    , Method.PATCH
+    ]
+
+  fun methodName Method.GET = "GET"
+    | methodName Method.HEAD = "HEAD"
+    | methodName Method.POST = "POST"
+    | methodName Method.PUT = "PUT"
+    | methodName Method.DELETE = "DELETE"
+    | methodName Method.CONNECT = "CONNECT"
+    | methodName Method.OPTIONS = "OPTIONS"
+    | methodName Method.TRACE = "TRACE"
+    | methodName Method.PATCH = "PATCH"
+
+  (* Builds the Allow header for a 405 response.  An implicit HEAD is allowed
+     whenever GET is, matching the retry performed by [routeRequest]. *)
+  fun allowedValue (router: (request, response) Router.t) target =
+    let
+      val buffer = CharArray.array (64, #"\000")
+      val length = ref 0
+      val getAllowed = ref false
+      fun append s =
+        let
+          val n = String.size s
+          fun loop i =
+            if i >= n then
+              ()
+            else
+              ( CharArray.update (buffer, !length + i, String.sub (s, i))
+              ; loop (i + 1)
+              )
+        in
+          loop 0;
+          length := !length + n
+        end
+      fun found method =
+        case Router.find router method target of
+          Router.Found _ => true
+        | _ => false
+      fun allowed method =
+        if method = Method.HEAD then !getAllowed orelse found Method.HEAD
+        else found method
+      fun loop i =
+        if i >= Array.length routerMethods then
+          ()
+        else
+          let
+            val method = Array.sub (routerMethods, i)
+            val ok = allowed method
+            val () = if method = Method.GET then getAllowed := ok else ()
+            val () =
+              if ok then
+                ( if !length > 0 then append ", " else ()
+                ; append (methodName method)
+                )
+              else
+                ()
+          in
+            loop (i + 1)
+          end
+    in
+      loop 0;
+      String.substring (CharArray.vector buffer, 0, !length)
+    end
+
+  fun matchedPath match =
+    case match of
+      Router.MethodNotAllowed => true
+    | _ => false
+
+  fun routeRequest (router: (request, response) Router.t) (req: request) :
+    response =
+    let
+      val target = #target req
+      fun dispatch method =
+        Router.find router method target
+      fun missing matched =
+        if matched then
+          addResponseHeader "Allow" (allowedValue router target)
+            (response405 methodNotAllowedBody)
+        else
+          response404 notFoundBody
+    in
+      case dispatch (#method req) of
+        Router.Found (handler, context) => handler req context
+      | result =>
+          if #method req = Method.HEAD then
+            (case dispatch Method.GET of
+               Router.Found (handler, context) => handler req context
+             | getResult =>
+                 missing (matchedPath result orelse matchedPath getResult))
+          else
+            missing (matchedPath result)
+    end
+
+  fun handleConnectionRouter state router =
+    handleConnection state (routeRequest router)
 end
 
 (* Compatibility wrapper for the ordinary socket case. *)

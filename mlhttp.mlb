@@ -5,6 +5,7 @@ $(SML_LIB)/smlnj-lib/Util/smlnj-lib.mlb
 src/utils.sml
 src/radix.sml
 src/http.sml
+src/router.sml
 src/header-names.sml
 src/parser.sml
 src/server.sig

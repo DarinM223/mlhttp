@@ -64,6 +64,76 @@ Then try:
 curl http://127.0.0.1:8080/hello
 ```
 
+## Routing
+
+`Router` is a radix-tree router. A route has a `Method.t`, a path pattern, and
+a handler. Path parameters are written as `:name`, capture exactly one path
+segment, and must occupy the whole segment; patterns such as `/:file.json` are
+rejected with `Router.BadRoute`. A query string in the pattern is ignored when
+matching; query values are read from the request target.
+
+A child router is mounted at a path prefix without a method and contributes all
+of its routes and methods. Handlers registered directly on the parent take
+precedence over mounts at the same path, and multiple mounts at the same path
+are tried in the order they were added.
+
+```sml
+structure Server = ServerFn (Socket)
+
+val app : (Server.request, Server.response) Router.t = Router.create ()
+val users : (Server.request, Server.response) Router.t = Router.create ()
+
+val () = Router.addHandler users Method.GET "/:id/posts"
+  (fn request => fn context =>
+     let
+       val id = Option.getOpt (Router.param context "id", "")
+       val age = Option.getOpt (Router.query context "age", "0")
+       val body = Byte.stringToBytes ("user " ^ id ^ ", age " ^ age ^ "\n")
+     in
+       Server.response200 body
+     end)
+
+val () = Router.addChild app "/users" users
+
+val () = Router.addHandler app Method.GET "/health"
+  (fn _ => fn _ => Server.response200 (Byte.stringToBytes "ok\n"))
+```
+
+A handler receives the request and a context. The context exposes path
+parameters and query values separately:
+
+```sml
+Router.param context "id"       (* string option *)
+Router.query context "age"      (* string option *)
+Router.paramSpan context "id"   (* zero-copy {start, len} option *)
+Router.querySpan context "age"  (* zero-copy {start, len} option *)
+```
+
+Use the router with the connection loop:
+
+```sml
+val state = Server.init socket
+Server.handleConnectionRouter state app
+```
+
+or route a single request with:
+
+```sml
+val response = Server.routeRequest app request
+```
+
+`Router.find` reports `Found`, `NotFound`, or `MethodNotAllowed`. When routing a
+request, `Server.routeRequest` dispatches `Found` to the handler, retries
+`HEAD` with `GET` if no explicit `HEAD` route exists, and turns `NotFound` and
+`MethodNotAllowed` into `404` and `405` responses. A `405` response includes an
+`Allow` header listing the methods that match the path. A child router is
+mounted at a path prefix and its routes are matched against the remaining path,
+so parameters from both levels are available to the handler.
+
+A router owns reusable capture buffers; use one router per concurrent
+connection, or serialize lookups. The context returned by `Router.find` is
+valid until the next lookup on the same router.
+
 ## Request values
 
 The handler passed to `handleConnection` receives a record of type

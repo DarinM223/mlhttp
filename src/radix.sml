@@ -430,6 +430,124 @@ struct
 
   fun remove ({root, size}: 'a t) key = deleteAt (size, root, key, 0)
 
+  (* Matches a key containing [wildcard] bytes against [text].  A wildcard
+     consumes one non-empty run of bytes up to (but not including) the
+     [delimiter] byte.  This is how route parameters such as [:id] are stored
+     by the router: the whole parameter name is replaced by a single wildcard
+     byte, so the compressed labels stay small and parameter extraction does
+     not need a second lookup.
+  
+     Captures are reported through [onCapture state index start len].  The
+     caller owns the storage and can grow it when [index] exceeds its current
+     capacity.  [captureCount] is advanced for each capture and restored when
+     a branch is abandoned.
+  
+     [accept] is called for a node value after deeper children have been
+     tried.  Returning true stops the search.  The callback sees the position
+     after the matched node label, which lets the router mount a child router
+     at a path prefix.  The search returns false and restores the capture
+     count when nothing was accepted. *)
+  fun findMatchString ({root, ...}: 'a t) (text: string) (start: int) (len: int)
+    (wildcard: Word8.word) (delimiter: Word8.word) (captureCount: int ref)
+    (onCapture: 's -> int -> int -> int -> unit)
+    (accept: 's -> 'a -> int -> bool) (state: 's) =
+    let
+      val endPos = start + len
+      val initialCount = !captureCount
+
+      fun addCapture pos len =
+        let val index = !captureCount
+        in onCapture state index pos len; captureCount := index + 1
+        end
+
+      fun matchLabel (lab: label) pos =
+        let
+          val labLen = #len lab
+          val i = ref 0
+          val p = ref pos
+          val ok = ref true
+        in
+          while !ok andalso !i < labLen do
+            let
+              val patternByte = labelChar lab (!i)
+            in
+              if
+                sameWord patternByte wildcard
+              then
+                let
+                  val segmentStart = !p
+                in
+                  while
+                    !p < endPos
+                    andalso not (sameWord (stringByte text (!p)) delimiter)
+                  do p := !p + 1;
+                  if !p = segmentStart then
+                    ok := false
+                  else
+                    (addCapture segmentStart (!p - segmentStart); i := !i + 1)
+                end
+              else if
+                !p < endPos andalso sameWord (stringByte text (!p)) patternByte
+              then
+                (p := !p + 1; i := !i + 1)
+              else
+                ok := false
+            end;
+          if !ok then SOME (!p) else NONE
+        end
+
+      fun loop (Node {prefix, children, value, ...}) pos =
+        let
+          val saved = !captureCount
+          fun fail () =
+            (captureCount := saved; false)
+        in
+          case matchLabel (!prefix) pos of
+            NONE => fail ()
+          | SOME pos' =>
+              let
+                fun acceptValue () =
+                  case !value of
+                    NONE => fail ()
+                  | SOME value =>
+                      if accept state value pos' then true else fail ()
+                fun tryChildren () =
+                  if pos' >= endPos then
+                    acceptValue ()
+                  else
+                    let
+                      val ch = stringByte text pos'
+                      val afterStatic = !captureCount
+                      fun tryWildcard () =
+                        let
+                          val afterWildcard = !captureCount
+                        in
+                          case findChild children wildcard of
+                            NONE => acceptValue ()
+                          | SOME (Edge {child, ...}) =>
+                              if loop child pos' then
+                                true
+                              else
+                                (captureCount := afterWildcard; acceptValue ())
+                        end
+                    in
+                      case findChild children ch of
+                        NONE => tryWildcard ()
+                      | SOME (Edge {child, ...}) =>
+                          if loop child pos' then true
+                          else (captureCount := afterStatic; tryWildcard ())
+                    end
+              in
+                tryChildren ()
+              end
+        end
+
+      val result = loop root start
+    in
+      if result then () else captureCount := initialCount;
+      result
+    end
+
   fun clear ({root, size}: 'a t) =
     let val Node {prefix, children, value} = root
     in prefix := emptyLabel; children := NoChildren; value := NONE; size := 0
