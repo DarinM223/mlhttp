@@ -17,6 +17,8 @@ sig
     , body: Word8Vector.vector
     }
 
+  type middleware = (request -> response) -> request -> response
+
   type entity_tag = {weak: bool, tag: string}
   type byte_range = {first: int, last: int}
 
@@ -39,6 +41,18 @@ sig
   val handleConnectionRouter: 'a t -> (request, response) Router.t -> unit
   val routeRequest: (request, response) Router.t -> request -> response
   val sendResponse: 'a t -> response -> unit
+
+  (* Middleware helpers. *)
+  val applyMiddlewares: middleware list -> middleware
+  val routeRequestWith: middleware
+                        -> (request, response) Router.t
+                        -> request
+                        -> response
+  val handleConnectionWith: 'a t -> middleware -> (request -> response) -> unit
+  val handleConnectionRouterWith: 'a t
+                                  -> middleware
+                                  -> (request, response) Router.t
+                                  -> unit
 
   (* Lower-level request parsing. *)
   val readRequestLine: 'a t
@@ -122,6 +136,7 @@ sig
   val removeResponseHeader: string -> response -> response
   val withBody: Word8Vector.vector -> response -> response
   val setResponseStatus: int -> string -> response -> response
+  val responseStatus: response -> int
   val responseHeader: string -> response -> string option
   val responseBody: response -> Word8Vector.vector
   val suppressBodyForHead: Method.t -> response -> response

@@ -9,3 +9,4 @@ simple.sml
 radix.sml
 router.sml
 server.sml
+static.sml

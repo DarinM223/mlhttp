@@ -61,6 +61,8 @@ struct
     , body: Word8Vector.vector
     }
 
+  type middleware = (request -> response) -> request -> response
+
   fun init (socket: 'a Transport.sock) : 'a t =
     { socket = socket
     , readBuffer = Unsafe.Word8Array.create bufferSize
@@ -1018,6 +1020,8 @@ struct
 
   fun responseBody ({body, ...}: response) = body
 
+  fun responseStatus ({status, ...}: response) = status
+
   fun setResponseHeader name value
     (response as {status, reason, headers, body}: response) =
     let
@@ -1667,6 +1671,18 @@ struct
 
   fun handleConnectionRouter state router =
     handleConnection state (routeRequest router)
+
+  fun applyMiddlewares middlewares handler =
+    List.foldr (fn (middleware, next) => middleware next) handler middlewares
+
+  fun routeRequestWith middleware router request =
+    middleware (routeRequest router) request
+
+  fun handleConnectionWith state middleware handler =
+    handleConnection state (middleware handler)
+
+  fun handleConnectionRouterWith state middleware router =
+    handleConnection state (routeRequestWith middleware router)
 end
 
 (* Compatibility wrapper for the ordinary socket case. *)

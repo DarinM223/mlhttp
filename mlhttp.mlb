@@ -14,5 +14,7 @@ ann "allowFFI true" in
   src/openssl.mlton.sml
 end
 src/server.sml
+src/static.sig
+src/static.sml
 src/tls.sml
 src/main.sml

@@ -134,6 +134,48 @@ A router owns reusable capture buffers; use one router per concurrent
 connection, or serialize lookups. The context returned by `Router.find` is
 valid until the next lookup on the same router.
 
+## Static files and middleware
+
+`StaticFn` builds a static-file middleware from a server structure. The root
+may be absolute or relative and is resolved once when the middleware is
+created:
+
+```sml
+structure Server = ServerFn (Socket)
+structure Static = StaticFn (Server)
+
+val files = Static.middleware "public"
+val state = Server.init socket
+Server.handleConnectionWith state files handler
+```
+
+The middleware serves `GET` and `HEAD` requests that resolve to a regular file
+below the root. Missing files, directories without an `index.html`, and other
+methods are passed to the next handler. It only accepts origin-form targets
+such as `/assets/app.js`, strips the query string, and sets `Content-Type`,
+`Last-Modified`, and `X-Content-Type-Options: nosniff`.
+
+Paths are decoded exactly once and validated segment by segment. Dot segments,
+hidden files, encoded `/` or `\`, NUL bytes, and other control characters are
+rejected with `403`; malformed percent escapes get a `400`. Symbolic links are
+resolved and must still point inside the root, so a link cannot be used to read
+outside the served directory. Directory entries are never listed.
+
+Middleware is just a function of type:
+
+```sml
+type middleware = (request -> response) -> request -> response
+```
+
+The server structure provides helpers for composing it:
+
+```sml
+Server.applyMiddlewares [a, b] handler     (* a runs before b *)
+Server.routeRequestWith files router       (* middleware before a router *)
+Server.handleConnectionWith state files handler
+Server.handleConnectionRouterWith state files router
+```
+
 ## Request values
 
 The handler passed to `handleConnection` receives a record of type

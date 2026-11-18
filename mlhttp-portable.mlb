@@ -11,4 +11,6 @@ src/header-names.sml
 src/parser.sml
 src/server.sig
 src/server.sml
+src/static.sig
+src/static.sml
 src/main.sml
