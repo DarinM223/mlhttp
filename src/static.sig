@@ -1,8 +1,9 @@
 signature STATIC =
 sig
   type request
-  type response
-  type middleware = (request -> response) -> request -> response
+  type response_writer
+  type handler = request -> response_writer -> unit
+  type middleware = handler -> handler
 
   (* Serves files below [root].  The path may be relative and is resolved
      when the middleware is created. *)

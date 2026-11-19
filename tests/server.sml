@@ -246,8 +246,11 @@ val () =
        setupSockets (fn (client, accepted) =>
          let
            val state = Server.init accepted
-           val () = Server.sendResponse state
-             (Server.response200 (Byte.stringToBytes "hello"))
+           val writer =
+             Server.makeWriter
+               (fn slice => ignore (Socket.sendVec (accepted, slice)))
+               Method.GET Version.HTTP_1_1
+           val () = Server.writeResponse writer (Byte.stringToBytes "hello")
            val response = recvUntil client (fn response =>
              String.isPrefix "HTTP/1.1 200 OK\r\n" response
              andalso contains "\r\n\r\nhello" response)
@@ -262,6 +265,38 @@ val () =
            thatEq bool
              {expect = true, actual = contains "\r\n\r\nhello" response}
          end))) (* ----------------------------------------------- *)
+    (title "Streams a chunked response body")
+    (test (fn () =>
+       setupSockets (fn (client, accepted) =>
+         let
+           val state = Server.init accepted
+           val _ = sendBytes client
+             "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+           val () = Server.handleConnection state (fn _ =>
+             fn writer =>
+               ( Server.setHeader writer "Content-Type" "text/plain"
+               ; Server.writeResponseBody writer
+                   (Word8VectorSlice.full (Byte.stringToBytes "hello"))
+               ; Server.writeResponseHeaders writer
+               ; Server.writeResponseBody writer
+                   (Word8VectorSlice.full (Byte.stringToBytes " world"))
+               ))
+           val response = recvUntil client (fn response =>
+             contains "0\r\n\r\n" response)
+         in
+           thatEq bool
+             { expect = true
+             , actual = contains "Transfer-Encoding: chunked\r\n" response
+             };
+           thatEq bool
+             { expect = true
+             , actual =
+                 contains "\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+                   response
+             };
+           thatEq int
+             {expect = 1, actual = countOccurrences "HTTP/1.1 200 OK" response}
+         end))) (* ----------------------------------------------- *)
     (title "Handles two requests on a persistent connection")
     (test (fn () =>
        setupSockets (fn (client, accepted) =>
@@ -272,16 +307,18 @@ val () =
              ("GET /one HTTP/1.1\r\nHost: localhost\r\n\r\n"
               ^ "GET /two HTTP/1.1\r\nHost: localhost\r\n\r\n")
            val () = Server.handleConnection state (fn request =>
-             let
-               val () = count := !count + 1
-               val response = Server.response200
-                 (Byte.stringToBytes (#target request))
-             in
-               if !count = 2 then
-                 Server.addResponseHeader "Connection" "close" response
-               else
-                 response
-             end)
+             fn writer =>
+               let
+                 val () = count := !count + 1
+                 val () =
+                   if !count = 2 then
+                     Server.setHeader writer "Connection" "close"
+                   else
+                     ()
+               in
+                 Server.writeResponse writer
+                   (Byte.stringToBytes (#target request))
+               end)
            val response = recvUntil client (fn response =>
              countOccurrences "HTTP/1.1 200 OK" response >= 2)
          in
@@ -300,7 +337,10 @@ val () =
            val _ = sendBytes client
              "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
            val () = Server.handleConnection state (fn _ =>
-             (called := true; Server.response200 (Byte.stringToBytes "bye")))
+             fn writer =>
+               ( called := true
+               ; Server.writeResponse writer (Byte.stringToBytes "bye")
+               ))
            val response = recvUntil client (fn response =>
              contains "bye" response)
          in
@@ -317,9 +357,10 @@ val () =
            val called = ref false
            val _ = sendBytes client "GET / HTTP/1.1\r\n\r\n"
            val () = Server.handleConnection state (fn _ =>
-             ( called := true
-             ; Server.response200 (Byte.stringToBytes "unexpected")
-             ))
+             fn writer =>
+               ( called := true
+               ; Server.writeResponse writer (Byte.stringToBytes "unexpected")
+               ))
            val response = recvUntil client (fn response =>
              String.isPrefix "HTTP/1.1 400 Bad Request\r\n" response)
          in
@@ -698,8 +739,10 @@ val () =
              ("GET / HTTP/1.1\r\nHost: localhost\r\n"
               ^ "If-None-Match: \"abc\"\r\nConnection: close\r\n\r\n")
            val () = Server.handleConnection state (fn _ =>
-             Server.addResponseHeader "ETag" "\"abc\""
-               (Server.response200 (Byte.stringToBytes "hello")))
+             fn writer =>
+               ( Server.setHeader writer "ETag" "\"abc\""
+               ; Server.writeResponse writer (Byte.stringToBytes "hello")
+               ))
            val response = recvUntil client (fn response =>
              contains "\r\n\r\n" response)
          in
@@ -718,7 +761,8 @@ val () =
              ("GET / HTTP/1.1\r\nHost: localhost\r\n"
               ^ "Range: bytes=0-4\r\nConnection: close\r\n\r\n")
            val () = Server.handleConnection state (fn _ =>
-             Server.response200 (Byte.stringToBytes "hello world"))
+             fn writer =>
+               Server.writeResponse writer (Byte.stringToBytes "hello world"))
            val response = recvUntil client (fn response =>
              contains "hello" response)
          in
@@ -743,7 +787,8 @@ val () =
              ("GET / HTTP/1.1\r\nHost: localhost\r\n"
               ^ "Range: bytes=100-200\r\nConnection: close\r\n\r\n")
            val () = Server.handleConnection state (fn _ =>
-             Server.response200 (Byte.stringToBytes "hello world"))
+             fn writer =>
+               Server.writeResponse writer (Byte.stringToBytes "hello world"))
            val response = recvUntil client (fn response =>
              contains "Content-Range: bytes */11\r\n" response)
          in
@@ -768,8 +813,10 @@ val () =
               ^ "Range: bytes=0-4\r\nIf-Range: \"other\"\r\n"
               ^ "Connection: close\r\n\r\n")
            val () = Server.handleConnection state (fn _ =>
-             Server.addResponseHeader "ETag" "\"abc\""
-               (Server.response200 (Byte.stringToBytes "hello world")))
+             fn writer =>
+               ( Server.setHeader writer "ETag" "\"abc\""
+               ; Server.writeResponse writer (Byte.stringToBytes "hello world")
+               ))
            val response = recvUntil client (fn response =>
              contains "hello world" response)
          in
@@ -789,8 +836,10 @@ val () =
               ^ "Range: bytes=6-10\r\nIf-Range: \"abc\"\r\n"
               ^ "Connection: close\r\n\r\n")
            val () = Server.handleConnection state (fn _ =>
-             Server.addResponseHeader "ETag" "\"abc\""
-               (Server.response200 (Byte.stringToBytes "hello world")))
+             fn writer =>
+               ( Server.setHeader writer "ETag" "\"abc\""
+               ; Server.writeResponse writer (Byte.stringToBytes "hello world")
+               ))
            val response = recvUntil client (fn response =>
              contains "world" response)
          in
@@ -816,7 +865,10 @@ val () =
              ("GET / HTTP/1.1\r\nHost: localhost\r\n"
               ^ "Expect: something-else\r\nConnection: close\r\n\r\n")
            val () = Server.handleConnection state (fn _ =>
-             (called := true; Server.response200 (Byte.stringToBytes "x")))
+             fn writer =>
+               ( called := true
+               ; Server.writeResponse writer (Byte.stringToBytes "x")
+               ))
            val response = recvUntil client (fn response =>
              contains "417 Expectation Failed" response)
          in
@@ -835,8 +887,10 @@ val () =
              ("GET / HTTP/1.1\r\nHost: localhost\r\n"
               ^ "If-Match: \"other\"\r\nConnection: close\r\n\r\n")
            val () = Server.handleConnection state (fn _ =>
-             Server.addResponseHeader "ETag" "\"abc\""
-               (Server.response200 (Byte.stringToBytes "hello")))
+             fn writer =>
+               ( Server.setHeader writer "ETag" "\"abc\""
+               ; Server.writeResponse writer (Byte.stringToBytes "hello")
+               ))
            val response = recvUntil client (fn response =>
              contains "\r\n\r\n" response)
          in
@@ -856,7 +910,8 @@ val () =
              ("GET / HTTP/1.1\r\nHost: localhost\r\n"
               ^ "Range: bytes=0-4,6-10\r\nConnection: close\r\n\r\n")
            val () = Server.handleConnection state (fn _ =>
-             Server.response200 (Byte.stringToBytes "hello world"))
+             fn writer =>
+               Server.writeResponse writer (Byte.stringToBytes "hello world"))
            val response = recvUntil client (fn response =>
              contains "Content-Range: bytes 6-10/11" response)
          in
@@ -878,15 +933,13 @@ val () =
     (title "Suppresses response body for HEAD requests")
     (test (fn () =>
        let
-         val response = Server.suppressBodyForHead Method.HEAD
-           (Server.response200 (Byte.stringToBytes "hello"))
+         val response =
+           TestHttp.captureResponse Method.HEAD Version.HTTP_1_1 (fn writer =>
+             Server.writeResponse writer (Byte.stringToBytes "hello"))
        in
-         thatEq int
-           { expect = 0
-           , actual = Word8Vector.length (Server.responseBody response)
-           };
+         thatEq string {expect = "", actual = #body response};
          thatEq (option string)
            { expect = SOME "5"
-           , actual = Server.responseHeader "Content-Length" response
+           , actual = TestHttp.header "Content-Length" response
            }
        end)) $

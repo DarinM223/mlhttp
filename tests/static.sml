@@ -12,6 +12,23 @@ fun writeText path text =
   in TextIO.output (stream, text); TextIO.closeOut stream
   end
 
+fun writeRepeated path ch count =
+  let
+    val stream = TextIO.openOut path
+    val chunk = String.implode (List.tabulate (1000, fn _ => ch))
+    fun loop remaining =
+      if remaining <= 0 then
+        ()
+      else
+        ( TextIO.output (stream, String.extract (chunk, 0, SOME
+            (Int.min (remaining, 1000))))
+        ; loop (remaining - 1000)
+        )
+  in
+    loop count;
+    TextIO.closeOut stream
+  end
+
 val base = OS.FileSys.tmpName ()
 val () = OS.FileSys.remove base handle _ => ()
 val () = makeDir base
@@ -30,6 +47,8 @@ val () = writeText (OS.Path.concat (root, "data.json")) "{\"ok\":true}\n"
 val () = writeText (OS.Path.concat (root, "script.js")) "console.log(1);\n"
 val () = writeText (OS.Path.concat (root, "noext")) "raw\n"
 val () = writeText (OS.Path.concat (root, ".secret")) "hidden\n"
+val largeSize = 200000
+val () = writeRepeated (OS.Path.concat (root, "large.bin")) #"x" largeSize
 val () = writeText (OS.Path.concat (outside, "secret.txt")) "TOP SECRET\n"
 val () = writeText (OS.Path.concat (sibling, "secret.txt")) "SIBLING SECRET\n"
 
@@ -89,24 +108,26 @@ fun makeRequest method target : Server.request =
   , body = Byte.stringToBytes ""
   }
 
-fun nextHandler _ =
-  Server.makeResponse 599 "Next" (Byte.stringToBytes "next")
+fun nextHandler _ writer =
+  ( Server.setStatus writer 599 "Next"
+  ; Server.writeResponse writer (Byte.stringToBytes "next")
+  )
 
 fun run middleware method target =
-  middleware nextHandler (makeRequest method target)
+  TestHttp.captureResponse method Version.HTTP_1_1 (middleware nextHandler
+    (makeRequest method target))
 
-fun responseText response =
-  Byte.bytesToString (Server.responseBody response)
+fun responseText response = #body response
 
 fun expectStatus expected response =
-  thatEq int {expect = expected, actual = Server.responseStatus response}
+  thatEq int {expect = expected, actual = #status response}
 
 fun expectBody expected response =
   thatEq string {expect = expected, actual = responseText response}
 
 fun expectHeader name expected response =
   thatEq (option string)
-    {expect = SOME expected, actual = Server.responseHeader name response}
+    {expect = SOME expected, actual = TestHttp.header name response}
 
 fun expectNext response =
   (expectStatus 599 response; expectBody "next" response)
@@ -137,7 +158,7 @@ val () =
          val response = get "/hello.txt"
        in
          expectServed "text/plain; charset=utf-8" "hello world\n" response;
-         that (Option.isSome (Server.responseHeader "Last-Modified" response))
+         that (Option.isSome (TestHttp.header "Last-Modified" response))
        end)) (* ----------------------------------------------- *)
     (title "Static serves index files and nested paths")
     (test (fn () =>
@@ -160,7 +181,8 @@ val () =
        in
          expectServed "text/plain; charset=utf-8" "hello world\n" withQuery;
          expectStatus 200 head;
-         expectBody "hello world\n" head
+         expectBody "" head;
+         expectHeader "Content-Length" "12" head
        end)) (* ----------------------------------------------- *)
     (title "Static selects common content types")
     (test (fn () =>
@@ -172,6 +194,21 @@ val () =
          expectHeader "Content-Type" "application/json" json;
          expectHeader "Content-Type" "text/javascript; charset=utf-8" js;
          expectHeader "Content-Type" "application/octet-stream" unknown
+       end)) (* ----------------------------------------------- *)
+    (title "Static streams large files in chunks")
+    (test (fn () =>
+       let
+         val response = get "/large.bin"
+         val body = responseText response
+       in
+         expectStatus 200 response;
+         expectHeader "Content-Type" "application/octet-stream" response;
+         expectHeader "Content-Length" (Int.toString largeSize) response;
+         thatEq int {expect = largeSize, actual = String.size body};
+         thatEq bool
+           { expect = true
+           , actual = List.all (fn ch => ch = #"x") (String.explode body)
+           }
        end)) (* ----------------------------------------------- *)
     (title "Static calls the next handler for missing paths")
     (test (fn () =>
@@ -243,8 +280,7 @@ val () =
        in
          List.app
            (fn target =>
-              thatEq int
-                {expect = 400, actual = Server.responseStatus (get target)})
+              thatEq int {expect = 400, actual = #status (get target)})
            malformed;
          List.app (fn target => expectForbidden (get target)) unsafe
        end)) (* ----------------------------------------------- *)
@@ -291,18 +327,21 @@ val () =
          expectNext absolute;
          expectNext relative;
          expectNext star;
-         thatEq int {expect = 400, actual = Server.responseStatus fragment}
+         thatEq int {expect = 400, actual = #status fragment}
        end)) (* ----------------------------------------------- *)
     (title "Server middleware helpers compose handlers")
     (test (fn () =>
        let
-         fun marking name next request =
-           Server.setResponseHeader name "yes" (next request)
-         val applied = (marking "X-Applied") nextHandler
-           (makeRequest Method.GET "/missing")
+         fun marking name next request writer =
+           (Server.addHeader writer name "yes"; next request writer)
+         val applied =
+           TestHttp.captureResponse Method.GET Version.HTTP_1_1
+             ((marking "X-Applied") nextHandler
+                (makeRequest Method.GET "/missing"))
          val chained =
-           Server.applyMiddlewares [marking "X-One", marking "X-Two"]
-             nextHandler (makeRequest Method.GET "/missing")
+           TestHttp.captureResponse Method.GET Version.HTTP_1_1
+             (Server.applyMiddlewares [marking "X-One", marking "X-Two"]
+                nextHandler (makeRequest Method.GET "/missing"))
        in
          expectNext applied;
          expectHeader "X-Applied" "yes" applied;
@@ -313,16 +352,20 @@ val () =
     (title "Server.routeRequestWith runs middleware before the router")
     (test (fn () =>
        let
-         val router: (Server.request, Server.response) Router.t =
+         val router: (Server.request, Server.response_writer -> unit) Router.t =
            Router.create ()
          val () = Router.addHandler router Method.GET "/health" (fn _ =>
-           fn _ => Server.response200 (Byte.stringToBytes "ok"))
+           fn _ =>
+             fn writer => Server.writeResponse writer (Byte.stringToBytes "ok"))
          val handler = Server.routeRequestWith (Static.middleware root) router
-         val fileResponse = handler (makeRequest Method.GET "/hello.txt")
-         val routeResponse = handler (makeRequest Method.GET "/health")
+         fun dispatch request =
+           TestHttp.captureResponse (#method request) (#version request)
+             (handler request)
+         val fileResponse = dispatch (makeRequest Method.GET "/hello.txt")
+         val routeResponse = dispatch (makeRequest Method.GET "/health")
        in
          expectServed "text/plain; charset=utf-8" "hello world\n" fileResponse;
-         thatEq int {expect = 200, actual = Server.responseStatus routeResponse};
+         thatEq int {expect = 200, actual = #status routeResponse};
          thatEq string {expect = "ok", actual = responseText routeResponse}
        end)) (* ----------------------------------------------- *)
     (title "Server.handleConnectionWith serves static files over a socket")
@@ -334,7 +377,10 @@ val () =
              "GET /hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
            val () =
              Server.handleConnectionWith state (Static.middleware root) (fn _ =>
-               Server.response404 (Byte.stringToBytes "not static"))
+               fn writer =>
+                 ( Server.setStatus writer 404 "Not Found"
+                 ; Server.writeResponse writer (Byte.stringToBytes "not static")
+                 ))
            val response = recvUntil client (fn response =>
              contains "hello world" response)
          in

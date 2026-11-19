@@ -6,8 +6,8 @@ sig
   (* Connection state. *)
   type 'a t
 
-  (* Response under construction. *)
-  type response
+  (* Writable response used by handlers. *)
+  type response_writer
 
   type request =
     { method: Method.t
@@ -17,7 +17,9 @@ sig
     , body: Word8Vector.vector
     }
 
-  type middleware = (request -> response) -> request -> response
+  type handler = request -> response_writer -> unit
+
+  type middleware = handler -> handler
 
   type entity_tag = {weak: bool, tag: string}
   type byte_range = {first: int, last: int}
@@ -37,21 +39,41 @@ sig
 
   (* Connection handling. *)
   val init: 'a sock -> 'a t
-  val handleConnection: 'a t -> (request -> response) -> unit
-  val handleConnectionRouter: 'a t -> (request, response) Router.t -> unit
-  val routeRequest: (request, response) Router.t -> request -> response
-  val sendResponse: 'a t -> response -> unit
+  val handleConnection: 'a t -> handler -> unit
+  val handleConnectionRouter: 'a t
+                              -> (request, response_writer -> unit) Router.t
+                              -> unit
+  val routeRequest: (request, response_writer -> unit) Router.t
+                    -> request
+                    -> response_writer
+                    -> unit
+
+  (* Streaming and in-memory responses. *)
+  val makeWriter: (Word8VectorSlice.slice -> unit)
+                  -> Method.t
+                  -> Version.t
+                  -> response_writer
+  val makeResponseWriter: 'a t -> request -> response_writer
+  val writeResponseHeaders: response_writer -> unit
+  val writeResponseBody: response_writer -> Word8VectorSlice.slice -> unit
+  val writeResponse: response_writer -> Word8Vector.vector -> unit
+  val setStatus: response_writer -> int -> string -> unit
+  val setHeader: response_writer -> string -> string -> unit
+  val addHeader: response_writer -> string -> string -> unit
+  val removeHeader: response_writer -> string -> unit
+  val toOutstream: int -> response_writer -> BinIO.outstream
 
   (* Middleware helpers. *)
   val applyMiddlewares: middleware list -> middleware
   val routeRequestWith: middleware
-                        -> (request, response) Router.t
+                        -> (request, response_writer -> unit) Router.t
                         -> request
-                        -> response
-  val handleConnectionWith: 'a t -> middleware -> (request -> response) -> unit
+                        -> response_writer
+                        -> unit
+  val handleConnectionWith: 'a t -> middleware -> handler -> unit
   val handleConnectionRouterWith: 'a t
                                   -> middleware
-                                  -> (request, response) Router.t
+                                  -> (request, response_writer -> unit) Router.t
                                   -> unit
 
   (* Lower-level request parsing. *)
@@ -105,39 +127,4 @@ sig
     -> {etag: entity_tag option, lastModified: Date.date option}
     -> precondition
   val resolveRanges: int -> (Int64.int * Int64.int) list -> range_selection
-
-  (* Response construction and modification. *)
-  val makeResponse: int -> string -> Word8Vector.vector -> response
-  val response200: Word8Vector.vector -> response
-  val response201: Word8Vector.vector -> response
-  val response204: unit -> response
-  val response206: Word8Vector.vector -> response
-  val response301: Word8Vector.vector -> response
-  val response302: Word8Vector.vector -> response
-  val response304: unit -> response
-  val response400: Word8Vector.vector -> response
-  val response401: Word8Vector.vector -> response
-  val response403: Word8Vector.vector -> response
-  val response404: Word8Vector.vector -> response
-  val response405: Word8Vector.vector -> response
-  val response408: Word8Vector.vector -> response
-  val response411: Word8Vector.vector -> response
-  val response412: Word8Vector.vector -> response
-  val response413: Word8Vector.vector -> response
-  val response414: Word8Vector.vector -> response
-  val response416: Word8Vector.vector -> response
-  val response417: Word8Vector.vector -> response
-  val response500: Word8Vector.vector -> response
-  val response501: Word8Vector.vector -> response
-  val response503: Word8Vector.vector -> response
-  val response505: Word8Vector.vector -> response
-  val addResponseHeader: string -> string -> response -> response
-  val setResponseHeader: string -> string -> response -> response
-  val removeResponseHeader: string -> response -> response
-  val withBody: Word8Vector.vector -> response -> response
-  val setResponseStatus: int -> string -> response -> response
-  val responseStatus: response -> int
-  val responseHeader: string -> response -> string option
-  val responseBody: response -> Word8Vector.vector
-  val suppressBodyForHead: Method.t -> response -> response
 end

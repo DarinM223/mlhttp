@@ -9,12 +9,12 @@ val () = Socket.Ctl.setREUSEADDR (listener, true)
 val () = Socket.bind (listener, address)
 val () = Socket.listen (listener, 16)
 
-fun handler (request: Server.request) =
+fun handler (request: Server.request) (writer: Server.response_writer) =
   let
     val body = Byte.stringToBytes ("Hello from " ^ #target request ^ "\n")
   in
-    Server.addResponseHeader "Content-Type" "text/plain; charset=utf-8"
-      (Server.response200 body)
+    Server.setHeader writer "Content-Type" "text/plain; charset=utf-8";
+    Server.writeResponse writer body
   end
 
 fun serve () =

@@ -25,12 +25,12 @@ val () = Socket.Ctl.setREUSEADDR (listener, true)
 val () = Socket.bind (listener, address)
 val () = Socket.listen (listener, 16)
 
-fun handler (request: Server.request) =
+fun handler (request: Server.request) (writer: Server.response_writer) =
   let
     val body = Byte.stringToBytes ("Hello from " ^ #target request ^ "\n")
   in
-    Server.addResponseHeader "Content-Type" "text/plain; charset=utf-8"
-      (Server.response200 body)
+    Server.setHeader writer "Content-Type" "text/plain; charset=utf-8";
+    Server.writeResponse writer body
   end
 
 fun serve () =
@@ -80,23 +80,26 @@ are tried in the order they were added.
 ```sml
 structure Server = ServerFn (Socket)
 
-val app : (Server.request, Server.response) Router.t = Router.create ()
-val users : (Server.request, Server.response) Router.t = Router.create ()
+val app : (Server.request, Server.response_writer -> unit) Router.t =
+  Router.create ()
+val users : (Server.request, Server.response_writer -> unit) Router.t =
+  Router.create ()
 
 val () = Router.addHandler users Method.GET "/:id/posts"
-  (fn request => fn context =>
+  (fn request => fn context => fn writer =>
      let
        val id = Option.getOpt (Router.param context "id", "")
        val age = Option.getOpt (Router.query context "age", "0")
        val body = Byte.stringToBytes ("user " ^ id ^ ", age " ^ age ^ "\n")
      in
-       Server.response200 body
+       Server.writeResponse writer body
      end)
 
 val () = Router.addChild app "/users" users
 
 val () = Router.addHandler app Method.GET "/health"
-  (fn _ => fn _ => Server.response200 (Byte.stringToBytes "ok\n"))
+  (fn _ => fn _ => fn writer =>
+     Server.writeResponse writer (Byte.stringToBytes "ok\n"))
 ```
 
 A handler receives the request and a context. The context exposes path
@@ -119,7 +122,7 @@ Server.handleConnectionRouter state app
 or route a single request with:
 
 ```sml
-val response = Server.routeRequest app request
+Server.routeRequest app request writer
 ```
 
 `Router.find` reports `Found`, `NotFound`, or `MethodNotAllowed`. When routing a
@@ -164,7 +167,8 @@ outside the served directory. Directory entries are never listed.
 Middleware is just a function of type:
 
 ```sml
-type middleware = (request -> response) -> request -> response
+type handler = request -> response_writer -> unit
+type middleware = handler -> handler
 ```
 
 The server structure provides helpers for composing it:
@@ -204,95 +208,137 @@ type request =
 A typical response might switch on the method and target:
 
 ```sml
-fun handler (request: Server.request) =
+fun handler (request: Server.request) (writer: Server.response_writer) =
   case (#method request, #target request) of
     (Method.GET, "/") =>
-      Server.response200 (Byte.stringToBytes "home\n")
+      Server.writeResponse writer (Byte.stringToBytes "home\n")
   | (Method.GET, "/health") =>
-      Server.response200 (Byte.stringToBytes "ok\n")
+      Server.writeResponse writer (Byte.stringToBytes "ok\n")
   | (Method.GET, _) =>
-      Server.response404 (Byte.stringToBytes "not found\n")
+      ( Server.setStatus writer 404 "Not Found"
+      ; Server.writeResponse writer (Byte.stringToBytes "not found\n")
+      )
   | _ =>
-      Server.response405 (Byte.stringToBytes "method not allowed\n")
+      ( Server.setStatus writer 405 "Method Not Allowed"
+      ; Server.writeResponse writer (Byte.stringToBytes "method not allowed\n")
+      )
 ```
 
-## Response values and helpers
+## Response writers
 
-A response is created with one of the helpers below, or with
-`makeResponse`:
+A handler writes directly to a `Server.response_writer`. The writer starts at
+`200 OK` with no headers. Status and headers stay mutable until the headers are
+sent:
 
 ```sml
-val response200 : Word8Vector.vector -> response
-val response201 : Word8Vector.vector -> response
-val response204 : unit -> response
-val response206 : Word8Vector.vector -> response
-val response301 : Word8Vector.vector -> response
-val response302 : Word8Vector.vector -> response
-val response304 : unit -> response
-val response400 : Word8Vector.vector -> response
-val response401 : Word8Vector.vector -> response
-val response403 : Word8Vector.vector -> response
-val response404 : Word8Vector.vector -> response
-val response405 : Word8Vector.vector -> response
-val response408 : Word8Vector.vector -> response
-val response411 : Word8Vector.vector -> response
-val response412 : Word8Vector.vector -> response
-val response413 : Word8Vector.vector -> response
-val response414 : Word8Vector.vector -> response
-val response416 : Word8Vector.vector -> response
-val response417 : Word8Vector.vector -> response
-val response500 : Word8Vector.vector -> response
-val response501 : Word8Vector.vector -> response
-val response503 : Word8Vector.vector -> response
-val response505 : Word8Vector.vector -> response
+val setStatus : response_writer -> int -> string -> unit
+val setHeader : response_writer -> string -> string -> unit
+val addHeader : response_writer -> string -> string -> unit
+val removeHeader : response_writer -> string -> unit
 ```
 
-Arbitrary responses can be built with:
+`setHeader` replaces an existing value or appends a new one. `addHeader` adds
+the header only if it is not already present. `removeHeader` removes it
+entirely:
 
 ```sml
-val response = Server.makeResponse 418 "I'm a Teapot"
-  (Byte.stringToBytes "short and stout\n")
+Server.setStatus writer 418 "I'm a Teapot"
+Server.setHeader writer "Content-Type" "text/html"
+Server.addHeader writer "X-Whatever" "value"
+Server.removeHeader writer "Content-Length"
 ```
 
-Headers are added and modified with:
+For an in-memory body, pass the complete vector to `writeResponse`:
 
 ```sml
-Server.addResponseHeader "Content-Type" "text/html" response
-Server.setResponseHeader "Cache-Control" "no-store" response
-Server.removeResponseHeader "Content-Length" response
+val writeResponse : response_writer -> Word8Vector.vector -> unit
 ```
-
-`addResponseHeader` adds the header only if it is not already present.
-`setResponseHeader` replaces an existing value or appends a new one.
-`removeResponseHeader` removes the header entirely.
-
-The body and status can also be changed:
 
 ```sml
-Server.withBody newBody response
-Server.setResponseStatus 202 "Accepted" response
+Server.writeResponse writer (Byte.stringToBytes "short and stout\n")
 ```
 
-The server adds `Date` and, when appropriate, `Content-Length`
-automatically. `Server.handleConnection` also applies HTTP semantics that do
-not need to be handled by the application:
+`writeResponse` marks the response as complete and sends it, adding
+`Content-Length` from the body. The server adds `Date` automatically.
+`handleConnection` also applies HTTP semantics that do not need to be handled by
+the application:
 
 - `HEAD` responses keep the correct `Content-Length` but send no body.
 - Conditional requests (`If-Match`, `If-None-Match`, `If-Modified-Since`,
   `If-Unmodified-Since`) are evaluated against `ETag` and `Last-Modified`
   response headers.
-- Single and multipart byte ranges are handled when the response has status
-  `200`.
+- Single and multipart byte ranges are handled when `writeResponse` is called
+  with status `200`.
 - `Expect: 100-continue` is handled automatically.
 - HTTP/1.1 `Host` validation is performed before the handler is called.
 - Persistent connections and `Connection: close` are handled by the
   connection loop.
 
-To force a connection to close after a response, add the header:
+To force a connection to close after a response, set the header before writing:
 
 ```sml
-Server.addResponseHeader "Connection" "close" response
+Server.setHeader writer "Connection" "close"
 ```
+
+## Streaming responses
+
+`writeResponse` needs the whole body up front. For large or generated bodies,
+write to the writer in chunks instead:
+
+```sml
+val writeResponseHeaders : response_writer -> unit
+val writeResponseBody : response_writer -> Word8VectorSlice.slice -> unit
+```
+
+Set the status and headers on the writer, then write the body in chunks:
+
+```sml
+fun handler (request: Server.request) (writer: Server.response_writer) =
+  let
+    val () = Server.setStatus writer 200 "OK"
+    val () = Server.setHeader writer "Content-Type" "text/plain; charset=utf-8"
+    val () = Server.writeResponseHeaders writer
+    val () =
+      List.app
+        (fn line =>
+           Server.writeResponseBody writer
+             (Word8VectorSlice.full (Byte.stringToBytes line)))
+        ["one\n", "two\n", "three\n"]
+  in
+    ()
+  end
+```
+
+`writeResponseHeaders` sends the status line and headers. Calling it after the
+body has started does nothing. `writeResponseBody` sends the headers first if
+they have not been sent yet, so an explicit `writeResponseHeaders` call is
+optional.
+
+If no `Content-Length` is set, an HTTP/1.1 response uses
+`Transfer-Encoding: chunked`; an HTTP/1.0 response is closed after the body.
+When the handler returns, the connection loop finishes the response and sends
+the terminating chunk if one is needed.
+
+The streaming path cannot evaluate byte ranges because the complete body is not
+available. Conditional requests are still applied when the headers are sent.
+For a complete body where ranges should work, use `writeResponse`:
+
+```sml
+Server.writeResponse writer completeBody
+```
+
+For code that expects a `BinIO.outstream`, `toOutstream` adapts the writer:
+
+```sml
+val toOutstream : int -> response_writer -> BinIO.outstream
+```
+
+Bytes written to the returned stream are sent with `writeResponseBody`, and
+closing the stream finishes the response.
+
+`StaticFn` streams files in chunks without reading them into memory first. A
+request with a `Range` header falls back to reading the file so the server can
+evaluate the range.
 
 ## Errors
 

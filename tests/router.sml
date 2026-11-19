@@ -164,13 +164,16 @@ val () =
     (title "Router dispatches through the server")
     (test (fn () =>
        let
-         val router: (Server.request, Server.response) Router.t =
+         val router: (Server.request, Server.response_writer -> unit) Router.t =
            Router.create ()
          val () = Router.addHandler router Method.GET "/hello/:name" (fn _ =>
            fn context =>
-             Server.addResponseHeader "Content-Type" "text/plain; charset=utf-8"
-               (Server.response200 (Byte.stringToBytes
-                  ("hi " ^ optionOr "?" (Router.param context "name")))))
+             fn writer =>
+               ( Server.setHeader writer "Content-Type"
+                   "text/plain; charset=utf-8"
+               ; Server.writeResponse writer (Byte.stringToBytes
+                   ("hi " ^ optionOr "?" (Router.param context "name")))
+               ))
          fun request method target : Server.request =
            { method = method
            , target = target
@@ -178,33 +181,24 @@ val () =
            , headers = Array.fromList [("host", "localhost")]
            , body = Byte.stringToBytes ""
            }
-         val ok = Server.routeRequest router (request Method.GET "/hello/ada")
-         val headOk = Server.routeRequest router
-           (request Method.HEAD "/hello/ada")
-         val missing = Server.routeRequest router
-           (request Method.GET "/missing")
-         val wrongMethod = Server.routeRequest router
-           (request Method.POST "/hello/ada")
+         fun dispatch request =
+           TestHttp.captureResponse (#method request) (#version request)
+             (Server.routeRequest router request)
+         val ok = dispatch (request Method.GET "/hello/ada")
+         val headOk = dispatch (request Method.HEAD "/hello/ada")
+         val missing = dispatch (request Method.GET "/missing")
+         val wrongMethod = dispatch (request Method.POST "/hello/ada")
        in
+         thatEq string {expect = "hi ada", actual = #body ok};
+         thatEq string {expect = "", actual = #body headOk};
+         thatEq (option string)
+           {expect = SOME "6", actual = TestHttp.header "Content-Length" headOk};
+         thatEq string {expect = "Not Found\n", actual = #body missing};
          thatEq string
-           { expect = "hi ada"
-           , actual = Byte.bytesToString (Server.responseBody ok)
-           };
-         thatEq string
-           { expect = "hi ada"
-           , actual = Byte.bytesToString (Server.responseBody headOk)
-           };
-         thatEq string
-           { expect = "Not Found\n"
-           , actual = Byte.bytesToString (Server.responseBody missing)
-           };
-         thatEq string
-           { expect = "Method Not Allowed\n"
-           , actual = Byte.bytesToString (Server.responseBody wrongMethod)
-           };
+           {expect = "Method Not Allowed\n", actual = #body wrongMethod};
          thatEq (option string)
            { expect = SOME "GET, HEAD"
-           , actual = Server.responseHeader "Allow" wrongMethod
+           , actual = TestHttp.header "Allow" wrongMethod
            }
        end)) (* ----------------------------------------------- *)
     (title "Router rejects a parameter with a literal suffix")

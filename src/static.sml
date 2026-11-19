@@ -6,13 +6,17 @@
    if they contain dot segments, encoded separators, NUL bytes, control
    characters, or hidden files.  Symlinks are resolved before opening a file
    and must still point inside the root. *)
-functor StaticFn(Server: SERVER) :> STATIC
-                                    where type request = Server.request
-                                    and type response = Server.response =
+functor StaticFn(Server: SERVER) :>
+  STATIC
+  where type request = Server.request
+  and type response_writer = Server.response_writer =
 struct
   type request = Server.request
-  type response = Server.response
-  type middleware = (request -> response) -> request -> response
+  type response_writer = Server.response_writer
+  type handler = request -> response_writer -> unit
+  type middleware = handler -> handler
+
+  val chunkSize = 65536
 
   (* Raised for a target that attempts to leave the root directory or access
      a hidden file. *)
@@ -200,12 +204,14 @@ struct
                    | SOME index =>
                        (case entryInfo index of
                           SOME indexInfo =>
-                            if Posix.FileSys.ST.isReg indexInfo then SOME index
-                            else NONE
+                            if Posix.FileSys.ST.isReg indexInfo then
+                              SOME (index, indexInfo)
+                            else
+                              NONE
                         | NONE => NONE)
                  end
                else if Posix.FileSys.ST.isReg info andalso relative <> "" then
-                 SOME canonical
+                 SOME (canonical, info)
                else
                  NONE)
     end
@@ -256,6 +262,30 @@ struct
   fun httpDate time =
     Date.fmt "%a, %d %b %Y %H:%M:%S GMT" (Date.fromTimeUniv time)
 
+  fun fileSize info =
+    Int.fromLarge (Position.toLarge (Posix.FileSys.ST.size info))
+
+  fun headerNameEquals name headerName =
+    String.size name = String.size headerName
+    andalso
+    let
+      fun loop i =
+        if
+          i >= String.size name
+        then true
+        else if
+          Char.toLower (String.sub (name, i))
+          = Char.toLower (String.sub (headerName, i))
+        then loop (i + 1)
+        else false
+    in
+      loop 0
+    end
+
+  fun requestHasHeader (request: request) name =
+    Array.exists (fn (headerName, _) => headerNameEquals name headerName)
+      (#headers request)
+
   fun readFileAttempt path =
     (let
        val stream = BinIO.openIn path
@@ -267,49 +297,102 @@ struct
      end)
     handle _ => NONE
 
-  fun responseForFile file body =
+  fun openInAttempt path =
+    SOME (BinIO.openIn path)
+    handle _ => NONE
+
+  fun configureFile writer file size =
+    ( Server.setStatus writer 200 "OK"
+    ; Server.setHeader writer "Content-Type" (contentType file)
+    ; Server.setHeader writer "X-Content-Type-Options" "nosniff"
+    ; Server.setHeader writer "Last-Modified"
+        (httpDate (OS.FileSys.modTime file))
+      handle _ => ()
+    ; Server.setHeader writer "Content-Length" (Int.toString size)
+    )
+
+  fun streamFile writer stream =
     let
-      val response = Server.response200 body
-      val response =
-        Server.setResponseHeader "Content-Type" (contentType file) response
-      val response =
-        Server.setResponseHeader "X-Content-Type-Options" "nosniff" response
-      val response =
-        (Server.setResponseHeader "Last-Modified"
-           (httpDate (OS.FileSys.modTime file)) response)
-        handle _ => response
+      fun loop () =
+        let
+          val chunk = BinIO.inputN (stream, chunkSize)
+        in
+          if Word8Vector.length chunk = 0 then
+            ()
+          else
+            ( Server.writeResponseBody writer (Word8VectorSlice.full chunk)
+            ; loop ()
+            )
+        end
     in
-      response
+      loop ()
     end
 
   (* Returns [NONE] when the request does not name a regular file below the
      root.  Unsafe and malformed targets get a response so they never fall
-     through to an application handler. *)
-  fun tryServe root path =
+     through to an application handler.
+  
+     Files are streamed in chunks.  A request with a Range header falls back to
+     loading the file so that the server can evaluate the range against the
+     complete body. *)
+  fun tryServe root request path =
     (case resolveFile root (pathSegments path) of
        NONE => NONE
-     | SOME file =>
-         (case readFileAttempt file of
-            NONE => NONE
-          | SOME body => SOME (responseForFile file body)))
+     | SOME (file, info) =>
+         if requestHasHeader request "range" then
+           (case readFileAttempt file of
+              NONE => NONE
+            | SOME body =>
+                SOME (fn writer =>
+                  ( configureFile writer file (fileSize info)
+                  ; Server.writeResponse writer body
+                  )))
+         else
+           (case openInAttempt file of
+              NONE => NONE
+            | SOME stream =>
+                SOME (fn writer =>
+                  let
+                    val () = configureFile writer file (fileSize info)
+                    val () = Server.writeResponseHeaders writer
+                  in
+                    if #method request = Method.HEAD then
+                      BinIO.closeIn stream
+                    else
+                      ( streamFile writer stream
+                        handle e => (BinIO.closeIn stream; raise e)
+                      ; BinIO.closeIn stream
+                      )
+                  end)))
     handle
-      UnsafePath => SOME (Server.response403 forbiddenBody)
-    | MalformedPath => SOME (Server.response400 badRequestBody)
+      UnsafePath =>
+        SOME (fn writer =>
+          ( Server.setStatus writer 403 "Forbidden"
+          ; Server.writeResponse writer forbiddenBody
+          ))
+    | MalformedPath =>
+        SOME (fn writer =>
+          ( Server.setStatus writer 400 "Bad Request"
+          ; Server.writeResponse writer badRequestBody
+          ))
 
   fun middleware rootPath =
     let
       val root = canonicalRoot rootPath
-      fun dispatch (next: request -> response) (request: request) =
+      fun dispatch (next: handler) (request: request) (writer: response_writer) =
         if #method request <> Method.GET andalso #method request <> Method.HEAD then
-          next request
+          next request writer
         else
           case classifyTarget (#target request) of
-            Skip => next request
-          | BadTarget => Server.response400 badRequestBody
+            Skip => next request writer
+          | BadTarget =>
+              ( Server.setStatus writer 400 "Bad Request"
+              ; Server.writeResponse writer badRequestBody
+              )
           | Target path =>
-              (case tryServe root path of
-                 NONE => next request
-               | SOME response => response)
+              (case tryServe root request path of
+                 NONE => next request writer
+               | SOME serve => serve writer)
     in
       dispatch
     end

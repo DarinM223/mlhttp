@@ -7,7 +7,7 @@ val () = Socket.Ctl.setREUSEADDR (listener, true)
 val () = Socket.bind (listener, address)
 val () = Socket.listen (listener, 16)
 
-structure TLS = TlsFn (OpenSSL)
+structure TLS = TlsFn(OpenSSL)
 open TLS
 
 val context = OpenSSL.newContext
@@ -18,13 +18,13 @@ val context = OpenSSL.newContext
   , verify = OpenSSL.NoVerify
   }
 
-fun handler (request: TlsServer.request) =
+fun handler (request: TlsServer.request) (writer: TlsServer.response_writer) =
   let
     val body = Byte.stringToBytes
       ("secure hello from " ^ #target request ^ "\n")
   in
-    TlsServer.addResponseHeader "Content-Type" "text/plain; charset=utf-8"
-      (TlsServer.response200 body)
+    TlsServer.setHeader writer "Content-Type" "text/plain; charset=utf-8";
+    TlsServer.writeResponse writer body
   end
 
 fun serve () =
