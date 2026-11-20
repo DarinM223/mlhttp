@@ -101,8 +101,61 @@ struct
       loop headers
     end
 
-  (* Runs [handler] against an in-memory writer and returns the serialized
-     response. *)
+  fun dechunk text =
+    let
+      val total = String.size text
+      fun findCRLF start =
+        case find "\r\n" (String.substring (text, start, total - start)) of
+          NONE => NONE
+        | SOME offset => SOME (start + offset)
+      fun trimSize line =
+        let
+          val sizePart =
+            case splitOn ";" line of
+              part :: _ => part
+            | [] => line
+          val sizePart = Substring.dropl Char.isSpace (Substring.full sizePart)
+          val sizePart = Substring.dropr Char.isSpace sizePart
+        in
+          Substring.string sizePart
+        end
+      fun parseSize line =
+        case
+          Int.scan StringCvt.HEX Substring.getc (Substring.full (trimSize line))
+        of
+          SOME (size, rest) => if Substring.isEmpty rest then size else 0
+        | NONE => 0
+      fun loop start acc =
+        case findCRLF start of
+          NONE => String.concat (List.rev acc)
+        | SOME lineEnd =>
+            let
+              val line = String.substring (text, start, lineEnd - start)
+              val size = parseSize line
+            in
+              if size <= 0 then
+                String.concat (List.rev acc)
+              else
+                let
+                  val dataStart = lineEnd + 2
+                  val dataEnd = dataStart + size
+                in
+                  if dataEnd + 2 > total then
+                    String.concat (List.rev acc)
+                  else
+                    loop (dataEnd + 2)
+                      (String.substring (text, dataStart, size) :: acc)
+                end
+            end
+    in
+      loop 0 []
+    end
+
+  fun containsToken token value =
+    Option.isSome (find token (String.map Char.toLower value))
+
+  (* Runs [handler] against an in-memory writer, finishes the response just as
+     [handleConnection] does, and returns the serialized bytes. *)
   fun capture method version handler =
     let
       val chunks = ref []
@@ -112,10 +165,24 @@ struct
           method version
     in
       handler writer;
+      ignore (Server.finishResponse writer);
       Byte.bytesToString (Word8Vector.concat (List.rev (!chunks)))
     end
 
   fun captureResponse method version handler =
-    parse (capture method version handler)
-(*#showBasis "tests_123.basis"*)
+    let
+      val response = parse (capture method version handler)
+    in
+      case header "Transfer-Encoding" response of
+        SOME value =>
+          if containsToken "chunked" value then
+            { status = #status response
+            , reason = #reason response
+            , headers = #headers response
+            , body = dechunk (#body response)
+            }
+          else
+            response
+      | NONE => response
+    end
 end

@@ -77,6 +77,7 @@ struct
     , prepared: bool ref
     , wroteBody: bool ref
     , finished: bool ref
+    , aborted: bool ref
     }
 
   type handler = request -> response_writer -> unit
@@ -1168,6 +1169,7 @@ struct
                 ; reason := "Not Modified"
                 ; headersRemove "Content-Length" headers
                 ; headersRemove "Content-Type" headers
+                ; headersRemove "Content-Range" headers
                 ; false
                 )
               else
@@ -1344,6 +1346,7 @@ struct
     , prepared = ref false
     , wroteBody = ref false
     , finished = ref false
+    , aborted = ref false
     }
 
   fun writeResponseHeaders
@@ -1361,8 +1364,17 @@ struct
                 addHeader writer "Accept-Ranges" "bytes"
               else
                 ()
-            ; if #preconditions writer () then ()
-              else (#suppressBody writer := true; #lengthHint writer := SOME 0)
+            ; if #preconditions writer () then
+                ()
+              else
+                ( #suppressBody writer := true
+                ; #lengthHint writer := SOME 0
+                ; removeHeader writer "Transfer-Encoding"
+                ; if statusHasBody (!(#status writer)) then
+                    setHeader writer "Content-Length" "0"
+                  else
+                    removeHeader writer "Content-Length"
+                )
             )
         val () =
           if writerHasHeader writer "Date" then ()
@@ -1388,6 +1400,14 @@ struct
                      ))
           else
             ()
+        (* A handler may have selected chunked framing explicitly, for example
+           when streaming a file without knowing its length up front. *)
+        val () =
+          if
+            statusHasBody (!(#status writer))
+            andalso writerHasToken writer "Transfer-Encoding" "chunked"
+          then #chunked writer := true
+          else ()
         val () =
           if method = Method.HEAD then #suppressBody writer := true else ()
         val shouldClose =
@@ -1427,7 +1447,7 @@ struct
         send (Word8VectorSlice.full (Byte.stringToBytes "\r\n"))
       end
 
-  fun writeResponseBody (writer as {send, ...}: response_writer)
+  fun writeResponseBodyRaw (writer as {send, ...}: response_writer)
     (slice: Word8VectorSlice.slice) =
     let
       val () = writeResponseHeaders writer
@@ -1435,6 +1455,8 @@ struct
       val length = Word8VectorSlice.length slice
     in
       if length = 0 then
+        ()
+      else if not (statusHasBody (!(#status writer))) then
         ()
       else if !(#suppressBody writer) then
         ()
@@ -1448,36 +1470,64 @@ struct
         send slice
     end
 
+  fun writeResponseBody (writer: response_writer) slice =
+    if !(#finished writer) orelse !(#prepared writer) then ()
+    else writeResponseBodyRaw writer slice
+
   (* Applies the response semantics that need the complete body and then sends
      it.  Streaming handlers should use [writeResponseHeaders] and
      [writeResponseBody] instead. *)
   fun writeResponse
     (writer as {method, status, preconditions, ranges, ...}: response_writer)
     (body: Word8Vector.vector) =
-    let
-      val () =
-        if !status = 200 then addHeader writer "Accept-Ranges" "bytes" else ()
-      val success = preconditions ()
-      val body =
-        if !status = 200 then ranges body
-        else if success then body
-        else emptyBody
-      val length = Word8Vector.length body
-      val () =
-        if method = Method.HEAD andalso !status <> 204 andalso !status <> 304 then
-          setHeader writer "Content-Length" (Int.toString length)
+    if
+      !(#finished writer) orelse !(#prepared writer)
+      orelse !(#headersSent writer)
+    then
+      ()
+    else
+      let
+        val () =
+          if !status = 200 then addHeader writer "Accept-Ranges" "bytes" else ()
+        val success = preconditions ()
+        val body =
+          if !status = 200 then ranges body
+          else if success then body
+          else emptyBody
+        val length = Word8Vector.length body
+        val () =
+          if method = Method.HEAD andalso !status <> 204 andalso !status <> 304 then
+            setHeader writer "Content-Length" (Int.toString length)
+          else
+            ()
+        val body = if method = Method.HEAD then emptyBody else body
+      in
+        #prepared writer := true;
+        #lengthHint writer := SOME (Word8Vector.length body);
+        writeResponseHeaders writer;
+        if statusHasBody (!status) then
+          writeResponseBodyRaw writer (Word8VectorSlice.full body)
         else
           ()
-      val body = if method = Method.HEAD then emptyBody else body
-    in
-      #prepared writer := true;
-      #lengthHint writer := SOME (Word8Vector.length body);
-      writeResponseHeaders writer;
-      if statusHasBody (!status) then
-        writeResponseBody writer (Word8VectorSlice.full body)
-      else
-        ()
-    end
+      end
+
+  (* Reports whether the response has been committed, that is whether the
+     status line and headers have already been written. Middleware can use this
+     to avoid writing a fallback response after an inner handler responded. *)
+  fun responseSent (writer: response_writer) =
+    !(#headersSent writer)
+
+  (* Reports whether [writeResponseBody] drops data for this response. A
+     streaming handler can check this after [writeResponseHeaders] and skip
+     reading the source when the client will not receive the body. *)
+  fun bodySuppressed (writer: response_writer) =
+    !(#suppressBody writer) orelse not (statusHasBody (!(#status writer)))
+
+  (* Marks a streamed body as incomplete. The connection is closed after the
+     response and a chunked response does not get its terminating chunk, so the
+     client can tell that the body is truncated. *)
+  fun abortResponse (writer: response_writer) =
+    (#aborted writer := true; #close writer := true)
 
   (* Completes a streamed response and reports whether the connection should be
      closed afterwards. *)
@@ -1498,10 +1548,11 @@ struct
             ; writeResponseHeaders writer
             )
         val () =
-          if !(#chunked writer) andalso not (!(#suppressBody writer)) then
-            send (Word8VectorSlice.full (Byte.stringToBytes "0\r\n\r\n"))
-          else
-            ()
+          if
+            !(#chunked writer) andalso not (!(#suppressBody writer))
+            andalso not (!(#aborted writer))
+          then send (Word8VectorSlice.full (Byte.stringToBytes "0\r\n\r\n"))
+          else ()
         val () = #finished writer := true
       in
         !(#close writer)
@@ -1533,6 +1584,7 @@ struct
       , prepared = ref false
       , wroteBody = ref false
       , finished = ref false
+      , aborted = ref false
       }
     end
 
@@ -1651,7 +1703,7 @@ struct
                   handler request writer
                   handle _ =>
                     if !(#headersSent writer) then
-                      #close writer := true
+                      (#aborted writer := true; #close writer := true)
                     else
                       ( setStatus writer 500 "Internal Server Error"
                       ; writeResponse writer

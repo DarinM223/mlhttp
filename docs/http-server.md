@@ -159,8 +159,10 @@ such as `/assets/app.js`, strips the query string, and sets `Content-Type`,
 `Last-Modified`, and `X-Content-Type-Options: nosniff`.
 
 Paths are decoded exactly once and validated segment by segment. Dot segments,
-hidden files, encoded `/` or `\`, NUL bytes, and other control characters are
-rejected with `403`; malformed percent escapes get a `400`. Symbolic links are
+dot-prefixed files (except a top-level `.well-known` directory, which is needed
+for ACME HTTP-01 challenges), encoded `/` or `\`, NUL bytes, and other control
+characters are rejected with `403`; malformed percent escapes get a `400`.
+Symbolic links are
 resolved and must still point inside the root, so a link cannot be used to read
 outside the served directory. Directory entries are never listed.
 
@@ -259,7 +261,34 @@ Server.writeResponse writer (Byte.stringToBytes "short and stout\n")
 ```
 
 `writeResponse` marks the response as complete and sends it, adding
-`Content-Length` from the body. The server adds `Date` automatically.
+`Content-Length` from the body. The server adds `Date` automatically. After
+`writeResponse`, later calls to `writeResponse` or `writeResponseBody` are
+ignored rather than appending bytes behind an already-declared body. After an
+explicit `writeResponseHeaders` call, `writeResponseBody` remains valid and is
+how a streaming handler sends its body.
+
+Middleware can check whether an inner handler already responded before writing
+a fallback:
+
+```sml
+val responseSent : response_writer -> bool
+```
+
+`responseSent` is true once the status line and headers have been written, which
+happens on the first body write or on an explicit `writeResponseHeaders` call.
+
+A streaming handler can ask whether the writer will drop its body, for example
+because the request was a `HEAD` or a conditional request turned the response
+into a `304`:
+
+```sml
+val bodySuppressed : response_writer -> bool
+```
+
+When it returns true, writing to the writer is harmless but the data is
+discarded. Handlers that read from a file or generate data incrementally can
+check it after `writeResponseHeaders` and skip that work entirely.
+
 `handleConnection` also applies HTTP semantics that do not need to be handled by
 the application:
 
@@ -316,8 +345,27 @@ optional.
 
 If no `Content-Length` is set, an HTTP/1.1 response uses
 `Transfer-Encoding: chunked`; an HTTP/1.0 response is closed after the body.
+Statuses that must not carry a body, such as `204`, `304`, and `1xx`, suppress
+streamed data even if `writeResponseBody` is called.
+
 When the handler returns, the connection loop finishes the response and sends
-the terminating chunk if one is needed.
+the terminating chunk if one is needed. This is also available as:
+
+```sml
+val finishResponse : response_writer -> bool
+```
+
+It reports whether the connection should be closed afterwards and is safe to
+call more than once. `toOutstream` calls it when the stream is closed.
+
+If a streamed body cannot be completed, mark the response as truncated:
+
+```sml
+val abortResponse : response_writer -> unit
+```
+
+`abortResponse` forces the connection to close and, for a chunked response,
+omits the terminating zero chunk so the client can detect the incomplete body.
 
 The streaming path cannot evaluate byte ranges because the complete body is not
 available. Conditional requests are still applied when the headers are sent.
@@ -336,16 +384,30 @@ val toOutstream : int -> response_writer -> BinIO.outstream
 Bytes written to the returned stream are sent with `writeResponseBody`, and
 closing the stream finishes the response.
 
-`StaticFn` streams files in chunks without reading them into memory first. A
-request with a `Range` header falls back to reading the file so the server can
-evaluate the range.
+`StaticFn` streams files in chunks without reading them into memory first.
+Streamed files use `Content-Length` from the initial `stat` rather than
+`Transfer-Encoding: chunked`. If the file grows during the request, only the
+advertised number of bytes is sent; if it shrinks, the server aborts the
+response and closes the connection so the client sees a truncated body instead
+of a length mismatch on a reused connection. A `HEAD` request still reports the
+size from the file's metadata without sending a body. Single, open-ended, and
+suffix `Range` requests are streamed with `206 Partial Content`; multiple
+ranges and conditional requests fall back to reading the file so the server can
+build the multipart body or evaluate the preconditions against the complete
+content.
 
 ## Errors
 
 `handleConnection` catches malformed requests and sends the appropriate `4xx`
-response where possible. If the application handler raises an exception, the
-server sends a `500 Internal Server Error` response and keeps the connection
-alive according to normal HTTP rules.
+response where possible. If the application handler raises an exception before
+the response headers have been sent, the server sends a `500 Internal Server
+Error` response and keeps the connection alive according to normal HTTP rules.
+
+If the handler raises after the headers have been sent, the response is already
+committed and cannot be replaced by a `500`. The server closes the connection
+and leaves the response truncated. For a chunked response it deliberately omits
+the terminating zero chunk, so the client can detect that the body is
+incomplete instead of treating the partial data as a successful response.
 
 The following exceptions are part of the server interface:
 

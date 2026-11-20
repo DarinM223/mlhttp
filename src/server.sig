@@ -57,6 +57,17 @@ sig
   val writeResponseHeaders: response_writer -> unit
   val writeResponseBody: response_writer -> Word8VectorSlice.slice -> unit
   val writeResponse: response_writer -> Word8Vector.vector -> unit
+  val finishResponse: response_writer -> bool
+  val responseSent: response_writer -> bool
+
+  (* Reports whether the writer dropped a body because of a HEAD request, a
+     status that cannot carry a body, or a failed precondition. *)
+  val bodySuppressed: response_writer -> bool
+
+  (* Marks the response as truncated and forces the connection to close after
+     it. Used when a streamed body cannot be completed. *)
+  val abortResponse: response_writer -> unit
+
   val setStatus: response_writer -> int -> string -> unit
   val setHeader: response_writer -> string -> string -> unit
   val addHeader: response_writer -> string -> string -> unit

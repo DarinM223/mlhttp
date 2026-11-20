@@ -901,6 +901,107 @@ val () =
              };
            thatEq bool {expect = false, actual = contains "hello" response}
          end))) (* ----------------------------------------------- *)
+    (title
+       "Streaming 412 removes chunked framing and keeps the connection usable")
+    (test (fn () =>
+       setupSockets (fn (client, accepted) =>
+         let
+           val state = Server.init accepted
+           val _ = sendBytes client
+             ("GET /one HTTP/1.1\r\nHost: localhost\r\n"
+              ^ "If-Match: \"other\"\r\n\r\n"
+              ^ "GET /two HTTP/1.1\r\nHost: localhost\r\n"
+              ^ "Connection: close\r\n\r\n")
+           val () = Server.handleConnection state (fn request =>
+             fn writer =>
+               if #target request = "/one" then
+                 ( Server.setHeader writer "ETag" "\"abc\""
+                 ; Server.setHeader writer "Transfer-Encoding" "chunked"
+                 ; Server.writeResponseHeaders writer
+                 ; Server.writeResponseBody writer
+                     (Word8VectorSlice.full (Byte.stringToBytes "hidden"))
+                 )
+               else
+                 Server.writeResponse writer (Byte.stringToBytes "two"))
+           val response = recvUntil client (fn response =>
+             contains "two" response)
+         in
+           thatEq bool
+             { expect = true
+             , actual =
+                 String.isPrefix "HTTP/1.1 412 Precondition Failed\r\n" response
+             };
+           thatEq int
+             { expect = 1
+             , actual =
+                 countOccurrences "HTTP/1.1 412 Precondition Failed" response
+             };
+           thatEq int
+             {expect = 1, actual = countOccurrences "HTTP/1.1 200 OK" response};
+           thatEq int
+             { expect = 1
+             , actual = countOccurrences "Content-Length: 0" response
+             };
+           thatEq bool
+             { expect = false
+             , actual = contains "Transfer-Encoding: chunked" response
+             };
+           thatEq bool {expect = false, actual = contains "hidden" response};
+           thatEq bool
+             { expect = true
+             , actual = contains "\r\n\r\nHTTP/1.1 200 OK" response
+             };
+           thatEq bool {expect = true, actual = contains "two" response}
+         end))) (* ----------------------------------------------- *)
+    (title "Streaming 304 sends no body and no message framing")
+    (test (fn () =>
+       setupSockets (fn (client, accepted) =>
+         let
+           val state = Server.init accepted
+           val _ = sendBytes client
+             ("GET / HTTP/1.1\r\nHost: localhost\r\n"
+              ^ "If-None-Match: \"abc\"\r\nConnection: close\r\n\r\n")
+           val () = Server.handleConnection state (fn _ =>
+             fn writer =>
+               ( Server.setHeader writer "ETag" "\"abc\""
+               ; Server.setHeader writer "Transfer-Encoding" "chunked"
+               ; Server.writeResponseHeaders writer
+               ; Server.writeResponseBody writer
+                   (Word8VectorSlice.full (Byte.stringToBytes "hidden"))
+               ))
+           val response = recvUntil client (fn response =>
+             contains "HTTP/1.1 304 Not Modified" response
+             andalso String.isSuffix "\r\n\r\n" response)
+         in
+           thatEq bool
+             { expect = true
+             , actual = String.isPrefix "HTTP/1.1 304 Not Modified\r\n" response
+             };
+           thatEq bool {expect = false, actual = contains "hidden" response};
+           thatEq bool
+             { expect = false
+             , actual = contains "Transfer-Encoding: chunked" response
+             };
+           thatEq bool
+             {expect = false, actual = contains "Content-Length:" response}
+         end))) (* ----------------------------------------------- *)
+    (title "bodySuppressed reports HEAD and bodiless statuses")
+    (test (fn () =>
+       let
+         fun suppressed method status =
+           let
+             val writer = Server.makeWriter (fn _ => ()) method Version.HTTP_1_1
+             val () = Server.setStatus writer status "Status"
+             val () = Server.writeResponseHeaders writer
+           in
+             Server.bodySuppressed writer
+           end
+       in
+         thatEq bool {expect = false, actual = suppressed Method.GET 200};
+         thatEq bool {expect = true, actual = suppressed Method.HEAD 200};
+         thatEq bool {expect = true, actual = suppressed Method.GET 204};
+         thatEq bool {expect = true, actual = suppressed Method.GET 304}
+       end)) (* ----------------------------------------------- *)
     (title "Returns multipart body for multiple byte ranges")
     (test (fn () =>
        setupSockets (fn (client, accepted) =>
@@ -942,4 +1043,253 @@ val () =
            { expect = SOME "5"
            , actual = TestHttp.header "Content-Length" response
            }
+       end)) (* ----------------------------------------------- *)
+    (title "Aborted chunked response omits the terminating chunk")
+    (test (fn () =>
+       setupSockets (fn (client, accepted) =>
+         let
+           val state = Server.init accepted
+           val _ = sendBytes client
+             "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+           val () = Server.handleConnection state (fn _ =>
+             fn writer =>
+               ( Server.writeResponseBody writer
+                   (Word8VectorSlice.full (Byte.stringToBytes "partial"))
+               ; raise Fail "handler failed after headers"
+               ))
+           val response = recvUntil client (fn response =>
+             contains "partial\r\n" response)
+         in
+           thatEq bool
+             { expect = true
+             , actual = contains "\r\n\r\n7\r\npartial\r\n" response
+             };
+           thatEq bool {expect = false, actual = contains "0\r\n\r\n" response}
+         end))) (* ----------------------------------------------- *)
+    (title "Streaming suppresses bodies for statuses without a body")
+    (test (fn () =>
+       List.app
+         (fn (status, reason) =>
+            let
+              val response =
+                TestHttp.captureResponse Method.GET Version.HTTP_1_1
+                  (fn writer =>
+                     ( Server.setStatus writer status reason
+                     ; Server.writeResponseBody writer
+                         (Word8VectorSlice.full (Byte.stringToBytes "leak"))
+                     ))
+            in
+              thatEq int {expect = status, actual = #status response};
+              thatEq string {expect = "", actual = #body response};
+              thatEq (option string)
+                { expect = NONE
+                , actual = TestHttp.header "Content-Length" response
+                };
+              thatEq (option string)
+                { expect = NONE
+                , actual = TestHttp.header "Transfer-Encoding" response
+                }
+            end)
+         [ (204, "No Content")
+         , (304, "Not Modified")
+         , (100, "Continue")
+         , (199, "Informational")
+         ])) (* ----------------------------------------------- *)
+    (title "Writes after writeResponse are ignored")
+    (test (fn () =>
+       let
+         val raw = TestHttp.capture Method.GET Version.HTTP_1_1 (fn writer =>
+           ( Server.writeResponse writer (Byte.stringToBytes "abc")
+           ; Server.writeResponseBody writer
+               (Word8VectorSlice.full (Byte.stringToBytes "def"))
+           ; Server.writeResponse writer (Byte.stringToBytes "ghi")
+           ))
+         val response = TestHttp.parse raw
+       in
+         thatEq string {expect = "abc", actual = #body response};
+         thatEq (option string)
+           { expect = SOME "3"
+           , actual = TestHttp.header "Content-Length" response
+           };
+         thatEq bool {expect = false, actual = contains "def" raw};
+         thatEq bool {expect = false, actual = contains "ghi" raw};
+         thatEq int
+           {expect = 1, actual = countOccurrences "HTTP/1.1 200 OK" raw}
+       end)) (* ----------------------------------------------- *)
+    (title "Second writeResponse is ignored")
+    (test (fn () =>
+       let
+         val raw = TestHttp.capture Method.GET Version.HTTP_1_1 (fn writer =>
+           ( Server.writeResponse writer (Byte.stringToBytes "first")
+           ; Server.writeResponse writer (Byte.stringToBytes "second")
+           ))
+         val response = TestHttp.parse raw
+       in
+         thatEq string {expect = "first", actual = #body response};
+         thatEq bool {expect = false, actual = contains "second" raw};
+         thatEq int
+           {expect = 1, actual = countOccurrences "HTTP/1.1 200 OK" raw}
+       end)) (* ----------------------------------------------- *)
+    (title "responseSent reports whether the response is committed")
+    (test (fn () =>
+       let
+         val beforeSent = ref true
+         val afterStatus = ref true
+         val afterHeaders = ref false
+         val afterBody = ref false
+         val _ = TestHttp.capture Method.GET Version.HTTP_1_1 (fn writer =>
+           ( beforeSent := Server.responseSent writer
+           ; Server.setStatus writer 201 "Created"
+           ; Server.setHeader writer "Content-Type" "text/plain"
+           ; afterStatus := Server.responseSent writer
+           ; Server.writeResponseHeaders writer
+           ; afterHeaders := Server.responseSent writer
+           ; Server.writeResponseBody writer
+               (Word8VectorSlice.full (Byte.stringToBytes "x"))
+           ; afterBody := Server.responseSent writer
+           ))
+       in
+         thatEq bool {expect = false, actual = !beforeSent};
+         thatEq bool {expect = false, actual = !afterStatus};
+         thatEq bool {expect = true, actual = !afterHeaders};
+         thatEq bool {expect = true, actual = !afterBody}
+       end)) (* ----------------------------------------------- *)
+    (title "Middleware can avoid a fallback after an inner response")
+    (test (fn () =>
+       let
+         val request: Server.request =
+           { method = Method.GET
+           , target = "/"
+           , version = Version.HTTP_1_1
+           , headers = Array.fromList []
+           , body = Byte.stringToBytes ""
+           }
+         fun fallback next request writer =
+           ( next request writer
+           ; if Server.responseSent writer then
+               ()
+             else
+               ( Server.setStatus writer 404 "Not Found"
+               ; Server.writeResponse writer (Byte.stringToBytes "fallback")
+               )
+           )
+         val responded = TestHttp.captureResponse Method.GET Version.HTTP_1_1
+           ((fallback (fn _ =>
+               fn writer =>
+                 Server.writeResponse writer (Byte.stringToBytes "inner")))
+              request)
+         val empty = TestHttp.captureResponse Method.GET Version.HTTP_1_1
+           ((fallback (fn _ => fn _ => ())) request)
+       in
+         thatEq int {expect = 200, actual = #status responded};
+         thatEq string {expect = "inner", actual = #body responded};
+         thatEq int {expect = 404, actual = #status empty};
+         thatEq string {expect = "fallback", actual = #body empty}
+       end)) (* ----------------------------------------------- *)
+    (title "Finishing an empty handler sends Content-Length zero")
+    (test (fn () =>
+       let
+         val response =
+           TestHttp.captureResponse Method.GET Version.HTTP_1_1 (fn _ => ())
+       in
+         thatEq int {expect = 200, actual = #status response};
+         thatEq string {expect = "", actual = #body response};
+         thatEq (option string)
+           { expect = SOME "0"
+           , actual = TestHttp.header "Content-Length" response
+           };
+         thatEq (option string)
+           { expect = NONE
+           , actual = TestHttp.header "Transfer-Encoding" response
+           }
+       end)) (* ----------------------------------------------- *)
+    (title "Finishing a streamed response sends the terminating chunk")
+    (test (fn () =>
+       let
+         val raw = TestHttp.capture Method.GET Version.HTTP_1_1 (fn writer =>
+           Server.writeResponseBody writer
+             (Word8VectorSlice.full (Byte.stringToBytes "hello")))
+         val response = TestHttp.parse raw
+       in
+         thatEq (option string)
+           { expect = SOME "chunked"
+           , actual = TestHttp.header "Transfer-Encoding" response
+           };
+         thatEq bool
+           { expect = true
+           , actual = contains "\r\n\r\n5\r\nhello\r\n0\r\n\r\n" raw
+           };
+         thatEq int {expect = 1, actual = countOccurrences "0\r\n\r\n" raw}
+       end)) (* ----------------------------------------------- *)
+    (title "HTTP/1.0 streaming without a length closes the connection")
+    (test (fn () =>
+       let
+         val raw = TestHttp.capture Method.GET Version.HTTP_1_0 (fn writer =>
+           Server.writeResponseBody writer
+             (Word8VectorSlice.full (Byte.stringToBytes "hello")))
+         val response = TestHttp.parse raw
+       in
+         thatEq string {expect = "hello", actual = #body response};
+         thatEq (option string)
+           { expect = SOME "close"
+           , actual = TestHttp.header "Connection" response
+           };
+         thatEq (option string)
+           {expect = NONE, actual = TestHttp.header "Content-Length" response};
+         thatEq (option string)
+           { expect = NONE
+           , actual = TestHttp.header "Transfer-Encoding" response
+           }
+       end)) (* ----------------------------------------------- *)
+    (title "HTTP/1.0 streaming with Content-Length sends no chunks")
+    (test (fn () =>
+       let
+         val raw = TestHttp.capture Method.GET Version.HTTP_1_0 (fn writer =>
+           ( Server.setHeader writer "Content-Length" "6"
+           ; Server.writeResponseHeaders writer
+           ; Server.writeResponseBody writer
+               (Word8VectorSlice.full (Byte.stringToBytes "one"))
+           ; Server.writeResponseBody writer
+               (Word8VectorSlice.full (Byte.stringToBytes "two"))
+           ))
+         val response = TestHttp.parse raw
+       in
+         thatEq int {expect = 200, actual = #status response};
+         thatEq string {expect = "onetwo", actual = #body response};
+         thatEq (option string)
+           { expect = SOME "6"
+           , actual = TestHttp.header "Content-Length" response
+           };
+         thatEq (option string)
+           { expect = NONE
+           , actual = TestHttp.header "Transfer-Encoding" response
+           };
+         thatEq bool {expect = false, actual = contains "\r\n3\r\n" raw};
+         thatEq bool
+           {expect = true, actual = String.isSuffix "\r\n\r\nonetwo" raw}
+       end)) (* ----------------------------------------------- *)
+    (title "toOutstream writes a chunked body and finishes on close")
+    (test (fn () =>
+       let
+         val chunks = ref []
+         val writer =
+           Server.makeWriter
+             (fn slice => chunks := Word8VectorSlice.vector slice :: !chunks)
+             Method.GET Version.HTTP_1_1
+         val stream = Server.toOutstream 1024 writer
+         val () = BinIO.output (stream, Byte.stringToBytes "hello")
+         val () = BinIO.closeOut stream
+         val raw = Byte.bytesToString (Word8Vector.concat (List.rev (!chunks)))
+         val response = TestHttp.parse raw
+       in
+         thatEq int {expect = 200, actual = #status response};
+         thatEq (option string)
+           { expect = SOME "chunked"
+           , actual = TestHttp.header "Transfer-Encoding" response
+           };
+         thatEq bool
+           { expect = true
+           , actual = contains "\r\n\r\n5\r\nhello\r\n0\r\n\r\n" raw
+           };
+         thatEq int {expect = 1, actual = countOccurrences "0\r\n\r\n" raw}
        end)) $

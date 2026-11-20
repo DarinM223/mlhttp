@@ -47,21 +47,34 @@ val () = writeText (OS.Path.concat (root, "data.json")) "{\"ok\":true}\n"
 val () = writeText (OS.Path.concat (root, "script.js")) "console.log(1);\n"
 val () = writeText (OS.Path.concat (root, "noext")) "raw\n"
 val () = writeText (OS.Path.concat (root, ".secret")) "hidden\n"
+val () = writeText (OS.Path.concat (root, "space name.txt")) "spaced\n"
 val largeSize = 200000
 val () = writeRepeated (OS.Path.concat (root, "large.bin")) #"x" largeSize
+val growPath = OS.Path.concat (root, "grow.bin")
+val shrinkPath = OS.Path.concat (root, "shrink.bin")
+val growSize = 100
+val shrinkSize = 200000
+val () = writeRepeated growPath #"g" growSize
+val () = writeRepeated shrinkPath #"s" shrinkSize
+val () = writeText (OS.Path.concat (root, "empty.bin")) ""
 val () = writeText (OS.Path.concat (outside, "secret.txt")) "TOP SECRET\n"
 val () = writeText (OS.Path.concat (sibling, "secret.txt")) "SIBLING SECRET\n"
 
 val sub = OS.Path.concat (root, "sub")
 val noindex = OS.Path.concat (root, "noindex")
 val gitDir = OS.Path.concat (root, ".git")
+val wellKnown = OS.Path.concat (root, ".well-known")
+val acme = OS.Path.concat (wellKnown, "acme-challenge")
 val () = makeDir sub
 val () = makeDir noindex
 val () = makeDir gitDir
+val () = makeDir wellKnown
+val () = makeDir acme
 val () = writeText (OS.Path.concat (sub, "index.html")) "sub index\n"
 val () = writeText (OS.Path.concat (sub, "page.html")) "page\n"
 val () = writeText (OS.Path.concat (noindex, "file.txt")) "file\n"
 val () = writeText (OS.Path.concat (gitDir, "config")) "git config\n"
+val () = writeText (OS.Path.concat (acme, "token")) "acme token\n"
 
 val () = Posix.FileSys.symlink
   {old = "hello.txt", new = OS.Path.concat (root, "inside-link.txt")}
@@ -100,22 +113,32 @@ val () = OS.Process.atExit (fn () => removeTree base handle _ => ())
 (* Helpers                                                                    *)
 (* -------------------------------------------------------------------------- *)
 
-fun makeRequest method target : Server.request =
+fun makeRequestFor version headers method target : Server.request =
   { method = method
   , target = target
-  , version = Version.HTTP_1_1
-  , headers = Array.fromList [("host", "localhost")]
+  , version = version
+  , headers = Array.fromList headers
   , body = Byte.stringToBytes ""
   }
+
+fun makeRequest method target =
+  makeRequestFor Version.HTTP_1_1 [("host", "localhost")] method target
 
 fun nextHandler _ writer =
   ( Server.setStatus writer 599 "Next"
   ; Server.writeResponse writer (Byte.stringToBytes "next")
   )
 
+fun runVersion middleware method version target =
+  TestHttp.captureResponse method version (middleware nextHandler
+    (makeRequestFor version [("host", "localhost")] method target))
+
+fun runWithHeaders middleware method version target headers =
+  TestHttp.captureResponse method version (middleware nextHandler
+    (makeRequestFor version headers method target))
+
 fun run middleware method target =
-  TestHttp.captureResponse method Version.HTTP_1_1 (middleware nextHandler
-    (makeRequest method target))
+  runVersion middleware method Version.HTTP_1_1 target
 
 fun responseText response = #body response
 
@@ -128,6 +151,28 @@ fun expectBody expected response =
 fun expectHeader name expected response =
   thatEq (option string)
     {expect = SOME expected, actual = TestHttp.header name response}
+
+fun expectNoHeader name response =
+  thatEq (option string) {expect = NONE, actual = TestHttp.header name response}
+
+fun allChars ch text =
+  List.all (fn actual => actual = ch) (String.explode text)
+
+(* Used by the file-leak test.  Returns ~1 when the platform does not expose
+   the process file-descriptor table. *)
+fun countOpenFds () =
+  (let
+     val dir = OS.FileSys.openDir "/proc/self/fd"
+     fun loop count =
+       case OS.FileSys.readDir dir of
+         NONE => count
+       | SOME _ => loop (count + 1)
+     val count = loop 0
+     val () = OS.FileSys.closeDir dir
+   in
+     count
+   end)
+  handle _ => ~1
 
 fun expectNext response =
   (expectStatus 599 response; expectBody "next" response)
@@ -145,6 +190,9 @@ fun expectServed expectedType expectedBody response =
 val static = Static.middleware root
 fun get target =
   run static Method.GET target
+fun getWith headers target =
+  runWithHeaders static Method.GET Version.HTTP_1_1 target
+    (("host", "localhost") :: headers)
 
 (* -------------------------------------------------------------------------- *)
 (* Tests                                                                      *)
@@ -195,20 +243,282 @@ val () =
          expectHeader "Content-Type" "text/javascript; charset=utf-8" js;
          expectHeader "Content-Type" "application/octet-stream" unknown
        end)) (* ----------------------------------------------- *)
-    (title "Static streams large files in chunks")
+    (title "Static streams large files with the initial Content-Length")
     (test (fn () =>
        let
          val response = get "/large.bin"
          val body = responseText response
+         val raw =
+           TestHttp.capture Method.GET Version.HTTP_1_1 (static nextHandler
+             (makeRequest Method.GET "/large.bin"))
        in
          expectStatus 200 response;
          expectHeader "Content-Type" "application/octet-stream" response;
          expectHeader "Content-Length" (Int.toString largeSize) response;
+         expectNoHeader "Transfer-Encoding" response;
+         that (not (String.isSuffix "0\r\n\r\n" raw));
          thatEq int {expect = largeSize, actual = String.size body};
+         thatEq bool {expect = true, actual = allChars #"x" body}
+       end)) (* ----------------------------------------------- *)
+    (title "Static sends Content-Length to HTTP/1.0 clients")
+    (test (fn () =>
+       let
+         val response =
+           runVersion static Method.GET Version.HTTP_1_0 "/hello.txt"
+       in
+         expectServed "text/plain; charset=utf-8" "hello world\n" response;
+         expectHeader "Content-Length" "12" response;
+         expectNoHeader "Transfer-Encoding" response;
+         expectNoHeader "Content-Range" response
+       end)) (* ----------------------------------------------- *)
+    (title "Static truncates a file that grows while streaming")
+    (test (fn () =>
+       let
+         val () = writeRepeated growPath #"g" growSize
+         val chunks = ref []
+         val mutated = ref false
+         val writer =
+           Server.makeWriter
+             (fn slice =>
+                let
+                  val text = Byte.bytesToString (Word8VectorSlice.vector slice)
+                in
+                  if
+                    not (!mutated) andalso String.size text > 0
+                    andalso allChars #"g" text
+                  then
+                    ( mutated := true
+                    ; let
+                        val stream = TextIO.openAppend growPath
+                      in
+                        TextIO.output (stream, String.implode
+                          (List.tabulate (50, fn _ => #"G")));
+                        TextIO.closeOut stream
+                      end
+                    )
+                  else
+                    ();
+                  chunks := text :: !chunks
+                end) Method.GET Version.HTTP_1_1
+         val () = static nextHandler (makeRequest Method.GET "/grow.bin") writer
+         val close = Server.finishResponse writer
+         val response = TestHttp.parse (String.concat (List.rev (!chunks)))
+       in
+         thatEq bool {expect = true, actual = !mutated};
+         thatEq int {expect = growSize, actual = String.size (#body response)};
+         thatEq bool {expect = true, actual = allChars #"g" (#body response)};
+         expectHeader "Content-Length" (Int.toString growSize) response;
+         thatEq bool {expect = false, actual = close}
+       end)) (* ----------------------------------------------- *)
+    (title "Static closes the connection when a file shrinks while streaming")
+    (test (fn () =>
+       let
+         val () = writeRepeated shrinkPath #"s" shrinkSize
+         val chunks = ref []
+         val mutated = ref false
+         val writer =
+           Server.makeWriter
+             (fn slice =>
+                let
+                  val text = Byte.bytesToString (Word8VectorSlice.vector slice)
+                in
+                  if
+                    not (!mutated) andalso String.size text > 0
+                    andalso allChars #"s" text
+                  then
+                    ( mutated := true
+                    ; let val stream = TextIO.openOut shrinkPath
+                      in TextIO.closeOut stream
+                      end
+                    )
+                  else
+                    ();
+                  chunks := text :: !chunks
+                end) Method.GET Version.HTTP_1_1
+         val () =
+           static nextHandler (makeRequest Method.GET "/shrink.bin") writer
+         val close = Server.finishResponse writer
+         val response = TestHttp.parse (String.concat (List.rev (!chunks)))
+       in
+         thatEq bool {expect = true, actual = !mutated};
+         thatEq bool {expect = true, actual = close};
+         expectHeader "Content-Length" (Int.toString shrinkSize) response;
+         expectNoHeader "Transfer-Encoding" response;
          thatEq bool
-           { expect = true
-           , actual = List.all (fn ch => ch = #"x") (String.explode body)
-           }
+           {expect = true, actual = String.size (#body response) < shrinkSize};
+         thatEq bool {expect = true, actual = allChars #"s" (#body response)}
+       end)) (* ----------------------------------------------- *)
+    (title "Static streams single, open-ended, and suffix ranges")
+    (test (fn () =>
+       let
+         val single = getWith [("range", "bytes=0-4")] "/hello.txt"
+         val openEnded = getWith [("range", "bytes=6-")] "/hello.txt"
+         val suffix = getWith [("range", "bytes=-5")] "/hello.txt"
+         val wholeSuffix = getWith [("range", "bytes=-999")] "/hello.txt"
+       in
+         expectStatus 206 single;
+         expectBody "hello" single;
+         expectHeader "Content-Range" "bytes 0-4/12" single;
+         expectHeader "Content-Length" "5" single;
+         expectNoHeader "Transfer-Encoding" single;
+         expectStatus 206 openEnded;
+         expectBody "world\n" openEnded;
+         expectHeader "Content-Range" "bytes 6-11/12" openEnded;
+         expectHeader "Content-Length" "6" openEnded;
+         expectStatus 206 suffix;
+         expectBody "orld\n" suffix;
+         expectHeader "Content-Range" "bytes 7-11/12" suffix;
+         expectHeader "Content-Length" "5" suffix;
+         expectStatus 206 wholeSuffix;
+         expectBody "hello world\n" wholeSuffix;
+         expectHeader "Content-Range" "bytes 0-11/12" wholeSuffix;
+         expectHeader "Content-Length" "12" wholeSuffix
+       end)) (* ----------------------------------------------- *)
+    (title "Static returns 416 for unsatisfiable ranges")
+    (test (fn () =>
+       let
+         val tooLarge = getWith [("range", "bytes=100-200")] "/hello.txt"
+         val empty = getWith [("range", "bytes=0-0")] "/empty.bin"
+       in
+         expectStatus 416 tooLarge;
+         expectBody "" tooLarge;
+         expectHeader "Content-Range" "bytes */12" tooLarge;
+         expectHeader "Content-Length" "0" tooLarge;
+         expectNoHeader "Transfer-Encoding" tooLarge;
+         expectStatus 416 empty;
+         expectBody "" empty;
+         expectHeader "Content-Range" "bytes */0" empty;
+         expectHeader "Content-Length" "0" empty;
+         expectNoHeader "Transfer-Encoding" empty
+       end)) (* ----------------------------------------------- *)
+    (title "Static buffers multiple ranges into a multipart response")
+    (test (fn () =>
+       setupSockets (fn (client, accepted) =>
+         let
+           val state = Server.init accepted
+           val _ = sendBytes client
+             ("GET /hello.txt HTTP/1.1\r\nHost: localhost\r\n"
+              ^ "Range: bytes=0-1,6-7\r\nConnection: close\r\n\r\n")
+           val () = Server.handleConnectionWith state static nextHandler
+           val response = recvUntil client (fn response =>
+             contains "--mlhttp-byteranges-boundary--" response)
+         in
+           thatEq bool
+             { expect = true
+             , actual =
+                 String.isPrefix "HTTP/1.1 206 Partial Content\r\n" response
+             };
+           thatEq bool
+             { expect = true
+             , actual =
+                 contains
+                   "Content-Type: multipart/byteranges; boundary=mlhttp-byteranges-boundary"
+                   response
+             };
+           thatEq bool
+             { expect = false
+             , actual = contains "Transfer-Encoding: chunked" response
+             };
+           thatEq bool {expect = true, actual = contains "he" response};
+           thatEq bool {expect = true, actual = contains "wo" response}
+         end))) (* ----------------------------------------------- *)
+    (title "Static applies conditional requests without chunked framing")
+    (test (fn () =>
+       setupSockets (fn (client, accepted) =>
+         let
+           val state = Server.init accepted
+           val _ = sendBytes client
+             ("GET /hello.txt HTTP/1.1\r\nHost: localhost\r\n"
+              ^ "If-Modified-Since: Thu, 01 Jan 2037 00:00:00 GMT\r\n\r\n"
+              ^ "GET /hello.txt HTTP/1.1\r\nHost: localhost\r\n"
+              ^ "If-Match: \"nope\"\r\nConnection: close\r\n\r\n")
+           val () = Server.handleConnectionWith state static nextHandler
+           val response = recvUntil client (fn response =>
+             contains "HTTP/1.1 412 Precondition Failed" response
+             andalso String.isSuffix "\r\n\r\n" response)
+         in
+           thatEq int
+             { expect = 1
+             , actual = countOccurrences "HTTP/1.1 304 Not Modified" response
+             };
+           thatEq int
+             { expect = 1
+             , actual =
+                 countOccurrences "HTTP/1.1 412 Precondition Failed" response
+             };
+           thatEq int
+             { expect = 1
+             , actual = countOccurrences "Content-Length: 0" response
+             };
+           thatEq bool
+             { expect = false
+             , actual = contains "Transfer-Encoding: chunked" response
+             };
+           thatEq bool
+             {expect = false, actual = contains "hello world" response};
+           thatEq bool
+             { expect = true
+             , actual =
+                 contains "\r\n\r\nHTTP/1.1 412 Precondition Failed" response
+             }
+         end))) (* ----------------------------------------------- *)
+    (title "Static 412 keeps a persistent connection in sync")
+    (test (fn () =>
+       setupSockets (fn (client, accepted) =>
+         let
+           val state = Server.init accepted
+           val _ = sendBytes client
+             ("GET /hello.txt HTTP/1.1\r\nHost: localhost\r\n"
+              ^ "If-Match: \"nope\"\r\n\r\n"
+              ^ "GET /hello.txt HTTP/1.1\r\nHost: localhost\r\n"
+              ^ "Connection: close\r\n\r\n")
+           val () = Server.handleConnectionWith state static nextHandler
+           val response = recvUntil client (fn response =>
+             contains "hello world" response)
+         in
+           thatEq int
+             { expect = 1
+             , actual =
+                 countOccurrences "HTTP/1.1 412 Precondition Failed" response
+             };
+           thatEq int
+             {expect = 1, actual = countOccurrences "HTTP/1.1 200 OK" response};
+           thatEq int
+             { expect = 1
+             , actual = countOccurrences "Content-Length: 0" response
+             };
+           thatEq bool
+             { expect = false
+             , actual = contains "Transfer-Encoding: chunked" response
+             };
+           thatEq bool
+             { expect = true
+             , actual = contains "\r\n\r\nHTTP/1.1 200 OK" response
+             };
+           thatEq bool {expect = true, actual = contains "hello world" response}
+         end))) (* ----------------------------------------------- *)
+    (title "Static closes the file when sending the response fails")
+    (test (fn () =>
+       let
+         val beforeFds = countOpenFds ()
+         fun attempt () =
+           let
+             val writer =
+               Server.makeWriter (fn _ => raise Server.ConnectionClosed)
+                 Method.GET Version.HTTP_1_1
+           in
+             ( static nextHandler (makeRequest Method.GET "/large.bin") writer
+             ; ()
+             )
+             handle Server.ConnectionClosed => ()
+           end
+         val () =
+           if beforeFds < 0 then ()
+           else List.app (fn _ => attempt ()) (List.tabulate (50, fn i => i))
+         val afterFds = countOpenFds ()
+       in
+         if beforeFds < 0 then ()
+         else thatEq bool {expect = true, actual = afterFds <= beforeFds + 2}
        end)) (* ----------------------------------------------- *)
     (title "Static calls the next handler for missing paths")
     (test (fn () =>
@@ -245,6 +555,7 @@ val () =
            , "/./hello.txt"
            , "/../root2/secret.txt"
            , "/sibling-link/secret.txt"
+           , "/.well-known/../../outside/secret.txt"
            ]
        in
          List.app (fn target => expectForbidden (get target)) attacks
@@ -284,18 +595,42 @@ val () =
            malformed;
          List.app (fn target => expectForbidden (get target)) unsafe
        end)) (* ----------------------------------------------- *)
-    (title "Static refuses hidden files")
+    (title "Static allows .well-known but blocks other dot-prefixed files")
     (test (fn () =>
        let
-         val attacks =
+         val served =
+           [ ("/.well-known/acme-challenge/token", "acme token\n")
+           , ("/%2ewell-known/acme-challenge/token", "acme token\n")
+           ]
+         val blocked =
            [ "/.secret"
            , "/.git/config"
            , "/%2esecret"
            , "/%2Egit/config"
-           , "/sub/../.secret"
+           , "/.well-known/../.secret"
+           , "/.well-known/.hidden"
+           , "/sub/.well-known/token"
            ]
        in
-         List.app (fn target => expectForbidden (get target)) attacks
+         List.app
+           (fn (target, body) =>
+              let val response = get target
+              in expectStatus 200 response; expectBody body response
+              end) served;
+         List.app (fn target => expectForbidden (get target)) blocked
+       end)) (* ----------------------------------------------- *)
+    (title "Static decodes escapes without changing segment structure")
+    (test (fn () =>
+       let
+         val encodedDot = get "/hello%2Etxt"
+         val encodedSpace = get "/space%20name.txt"
+         val repeatedSlashes = get "//sub//page.html"
+         val trailingSlashes = get "/sub///"
+       in
+         expectServed "text/plain; charset=utf-8" "hello world\n" encodedDot;
+         expectServed "text/plain; charset=utf-8" "spaced\n" encodedSpace;
+         expectServed "text/html; charset=utf-8" "page\n" repeatedSlashes;
+         expectServed "text/html; charset=utf-8" "sub index\n" trailingSlashes
        end)) (* ----------------------------------------------- *)
     (title "Static resolves symlinks and rejects escapes")
     (test (fn () =>
@@ -391,5 +726,12 @@ val () =
              { expect = true
              , actual =
                  contains "Content-Type: text/plain; charset=utf-8" response
-             }
+             };
+           thatEq bool
+             {expect = true, actual = contains "Content-Length: 12" response};
+           thatEq bool
+             { expect = false
+             , actual = contains "Transfer-Encoding: chunked" response
+             };
+           thatEq bool {expect = false, actual = contains "0\r\n\r\n" response}
          end))) $
