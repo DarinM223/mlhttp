@@ -239,9 +239,10 @@ val addHeader : response_writer -> string -> string -> unit
 val removeHeader : response_writer -> string -> unit
 ```
 
-`setHeader` replaces an existing value or appends a new one. `addHeader` adds
-the header only if it is not already present. `removeHeader` removes it
-entirely:
+`setHeader` adds the header if it is not present yet and replaces an existing
+value otherwise. `addHeader` always appends, so it can emit repeated headers
+such as multiple `Set-Cookie` fields. `removeHeader` removes every value for the
+header:
 
 ```sml
 Server.setStatus writer 418 "I'm a Teapot"
@@ -346,7 +347,13 @@ optional.
 If no `Content-Length` is set, an HTTP/1.1 response uses
 `Transfer-Encoding: chunked`; an HTTP/1.0 response is closed after the body.
 Statuses that must not carry a body, such as `204`, `304`, and `1xx`, suppress
-streamed data even if `writeResponseBody` is called.
+streamed data even if `writeResponseBody` is called. A `HEAD` response does not
+add message framing that is only needed to delimit a body.
+
+When a handler declares `Content-Length`, the server counts the bytes written
+and refuses to send more than the declared amount. If the response is finished
+before that many bytes were written, the connection is closed afterwards so a
+short body cannot be mistaken for the start of the next response.
 
 When the handler returns, the connection loop finishes the response and sends
 the terminating chunk if one is needed. This is also available as:
@@ -392,9 +399,10 @@ response and closes the connection so the client sees a truncated body instead
 of a length mismatch on a reused connection. A `HEAD` request still reports the
 size from the file's metadata without sending a body. Single, open-ended, and
 suffix `Range` requests are streamed with `206 Partial Content`; multiple
-ranges and conditional requests fall back to reading the file so the server can
-build the multipart body or evaluate the preconditions against the complete
-content.
+ranges and range requests that also carry conditional headers fall back to
+reading the file so the server can build the multipart body or apply the
+preconditions before streaming. A conditional request without a `Range` is
+still streamed: a `304` or `412` suppresses the body before the file is read.
 
 ## Errors
 
@@ -402,6 +410,9 @@ content.
 response where possible. If the application handler raises an exception before
 the response headers have been sent, the server sends a `500 Internal Server
 Error` response and keeps the connection alive according to normal HTTP rules.
+Any headers the failed handler had already set are discarded, so stale
+`Content-Length`, `Set-Cookie`, or `Location` values cannot leak into the error
+response.
 
 If the handler raises after the headers have been sent, the response is already
 committed and cannot be replaced by a `500`. The server closes the connection

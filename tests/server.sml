@@ -1044,6 +1044,40 @@ val () =
            , actual = TestHttp.header "Content-Length" response
            }
        end)) (* ----------------------------------------------- *)
+    (title "HEAD streaming does not add body framing")
+    (test (fn () =>
+       let
+         val response =
+           TestHttp.captureResponse Method.HEAD Version.HTTP_1_1 (fn writer =>
+             Server.writeResponseBody writer
+               (Word8VectorSlice.full (Byte.stringToBytes "hello")))
+       in
+         thatEq string {expect = "", actual = #body response};
+         thatEq (option string)
+           {expect = NONE, actual = TestHttp.header "Content-Length" response};
+         thatEq (option string)
+           { expect = NONE
+           , actual = TestHttp.header "Transfer-Encoding" response
+           }
+       end)) (* ----------------------------------------------- *)
+    (title "addHeader appends while setHeader replaces")
+    (test (fn () =>
+       let
+         val raw = TestHttp.capture Method.GET Version.HTTP_1_1 (fn writer =>
+           ( Server.addHeader writer "Set-Cookie" "a=1"
+           ; Server.addHeader writer "Set-Cookie" "b=2"
+           ; Server.setHeader writer "X-Test" "old"
+           ; Server.setHeader writer "X-Test" "new"
+           ; Server.writeResponse writer (Byte.stringToBytes "ok")
+           ))
+       in
+         thatEq int {expect = 2, actual = countOccurrences "Set-Cookie: " raw};
+         thatEq bool {expect = true, actual = contains "Set-Cookie: a=1" raw};
+         thatEq bool {expect = true, actual = contains "Set-Cookie: b=2" raw};
+         thatEq int {expect = 1, actual = countOccurrences "X-Test: " raw};
+         thatEq bool {expect = true, actual = contains "X-Test: new" raw};
+         thatEq bool {expect = false, actual = contains "X-Test: old" raw}
+       end)) (* ----------------------------------------------- *)
     (title "Aborted chunked response omits the terminating chunk")
     (test (fn () =>
        setupSockets (fn (client, accepted) =>
@@ -1065,6 +1099,46 @@ val () =
              , actual = contains "\r\n\r\n7\r\npartial\r\n" response
              };
            thatEq bool {expect = false, actual = contains "0\r\n\r\n" response}
+         end))) (* ----------------------------------------------- *)
+    (title "500 fallback discards headers set by the failed handler")
+    (test (fn () =>
+       setupSockets (fn (client, accepted) =>
+         let
+           val state = Server.init accepted
+           val _ = sendBytes client
+             ("GET /fail HTTP/1.1\r\nHost: localhost\r\n\r\n"
+              ^ "GET /ok HTTP/1.1\r\nHost: localhost\r\n"
+              ^ "Connection: close\r\n\r\n")
+           val () = Server.handleConnection state (fn request =>
+             fn writer =>
+               if #target request = "/fail" then
+                 ( Server.setHeader writer "Content-Length" "1000"
+                 ; Server.setHeader writer "X-Stale" "should-not-appear"
+                 ; raise Fail "handler failed"
+                 )
+               else
+                 Server.writeResponse writer (Byte.stringToBytes "ok"))
+           val response = recvUntil client (fn response =>
+             contains "HTTP/1.1 200 OK" response)
+         in
+           thatEq bool
+             { expect = true
+             , actual =
+                 String.isPrefix "HTTP/1.1 500 Internal Server Error\r\n"
+                   response
+             };
+           thatEq bool {expect = false, actual = contains "X-Stale" response};
+           thatEq bool {expect = false, actual = contains "1000" response};
+           thatEq bool
+             {expect = true, actual = contains "Content-Length: 15" response};
+           thatEq bool
+             {expect = true, actual = contains "Internal error\n" response};
+           thatEq int
+             {expect = 1, actual = countOccurrences "HTTP/1.1 200 OK" response};
+           thatEq bool
+             { expect = true
+             , actual = contains "Internal error\nHTTP/1.1 200 OK" response
+             }
          end))) (* ----------------------------------------------- *)
     (title "Streaming suppresses bodies for statuses without a body")
     (test (fn () =>
@@ -1267,6 +1341,51 @@ val () =
          thatEq bool {expect = false, actual = contains "\r\n3\r\n" raw};
          thatEq bool
            {expect = true, actual = String.isSuffix "\r\n\r\nonetwo" raw}
+       end)) (* ----------------------------------------------- *)
+    (title "Finishing under a declared Content-Length closes the connection")
+    (test (fn () =>
+       let
+         val chunks = ref []
+         val writer =
+           Server.makeWriter
+             (fn slice => chunks := Word8VectorSlice.vector slice :: !chunks)
+             Method.GET Version.HTTP_1_1
+         val () = Server.setHeader writer "Content-Length" "5"
+         val () = Server.writeResponseBody writer
+           (Word8VectorSlice.full (Byte.stringToBytes "abc"))
+         val close = Server.finishResponse writer
+         val raw = Byte.bytesToString (Word8Vector.concat (List.rev (!chunks)))
+         val response = TestHttp.parse raw
+       in
+         thatEq bool {expect = true, actual = close};
+         thatEq string {expect = "abc", actual = #body response};
+         thatEq (option string)
+           { expect = SOME "5"
+           , actual = TestHttp.header "Content-Length" response
+           }
+       end)) (* ----------------------------------------------- *)
+    (title "Writes past a declared Content-Length are refused")
+    (test (fn () =>
+       let
+         val chunks = ref []
+         val writer =
+           Server.makeWriter
+             (fn slice => chunks := Word8VectorSlice.vector slice :: !chunks)
+             Method.GET Version.HTTP_1_1
+         val () = Server.setHeader writer "Content-Length" "3"
+         val () = Server.writeResponseBody writer
+           (Word8VectorSlice.full (Byte.stringToBytes "hello"))
+         val close = Server.finishResponse writer
+         val raw = Byte.bytesToString (Word8Vector.concat (List.rev (!chunks)))
+         val response = TestHttp.parse raw
+       in
+         thatEq bool {expect = true, actual = close};
+         thatEq string {expect = "hel", actual = #body response};
+         thatEq bool {expect = false, actual = contains "lo" raw};
+         thatEq (option string)
+           { expect = SOME "3"
+           , actual = TestHttp.header "Content-Length" response
+           }
        end)) (* ----------------------------------------------- *)
     (title "toOutstream writes a chunked body and finishes on close")
     (test (fn () =>

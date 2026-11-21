@@ -69,7 +69,9 @@ sig
   val abortResponse: response_writer -> unit
 
   val setStatus: response_writer -> int -> string -> unit
+  (* Adds the header if it is not present yet, otherwise replaces its value. *)
   val setHeader: response_writer -> string -> string -> unit
+  (* Always appends, so repeated headers such as Set-Cookie can be emitted. *)
   val addHeader: response_writer -> string -> string -> unit
   val removeHeader: response_writer -> string -> unit
   val toOutstream: int -> response_writer -> BinIO.outstream

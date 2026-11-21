@@ -73,7 +73,8 @@ struct
     , suppressBody: bool ref
     , chunked: bool ref
     , close: bool ref
-    , lengthHint: int option ref
+    , declaredLength: int option ref
+    , bodyBytes: int ref
     , prepared: bool ref
     , wroteBody: bool ref
     , finished: bool ref
@@ -1013,11 +1014,8 @@ struct
     end
 
   fun headersAdd name value headers =
-    if headersHave name headers then
-      ()
-    else
-      ResponseHeaderDynArray.update
-        (headers, ResponseHeaderDynArray.bound headers + 1, (name, value))
+    ResponseHeaderDynArray.update
+      (headers, ResponseHeaderDynArray.bound headers + 1, (name, value))
 
   fun headersSet name value headers =
     let
@@ -1100,6 +1098,9 @@ struct
 
   fun removeHeader (writer: response_writer) name =
     headersRemove name (#headers writer)
+
+  fun clearHeaders (writer: response_writer) =
+    ResponseHeaderDynArray.truncate (#headers writer, 0)
 
   fun writerHasHeader writer name =
     headersHave name (#headers writer)
@@ -1342,7 +1343,8 @@ struct
     , suppressBody = ref false
     , chunked = ref false
     , close = ref false
-    , lengthHint = ref NONE
+    , declaredLength = ref NONE
+    , bodyBytes = ref 0
     , prepared = ref false
     , wroteBody = ref false
     , finished = ref false
@@ -1360,15 +1362,15 @@ struct
           if !(#prepared writer) then
             ()
           else
-            ( if !(#status writer) = 200 then
-                addHeader writer "Accept-Ranges" "bytes"
-              else
-                ()
+            ( if
+                !(#status writer) = 200
+                andalso not (writerHasHeader writer "Accept-Ranges")
+              then addHeader writer "Accept-Ranges" "bytes"
+              else ()
             ; if #preconditions writer () then
                 ()
               else
                 ( #suppressBody writer := true
-                ; #lengthHint writer := SOME 0
                 ; removeHeader writer "Transfer-Encoding"
                 ; if statusHasBody (!(#status writer)) then
                     setHeader writer "Content-Length" "0"
@@ -1377,27 +1379,24 @@ struct
                 )
             )
         val () =
+          if method = Method.HEAD then #suppressBody writer := true else ()
+        val () =
           if writerHasHeader writer "Date" then ()
           else addHeader writer "Date" (httpDate ())
         val () =
           if
             statusHasBody (!(#status writer))
+            andalso not (!(#suppressBody writer))
             andalso not (writerHasHeader writer "Content-Length")
             andalso not (writerHasHeader writer "Transfer-Encoding")
           then
-            case !(#lengthHint writer) of
-              SOME length =>
-                addHeader writer "Content-Length" (Int.toString length)
-            | NONE =>
-                (case version of
-                   Version.HTTP_1_1 =>
-                     ( addHeader writer "Transfer-Encoding" "chunked"
-                     ; #chunked writer := true
-                     )
-                 | Version.HTTP_1_0 =>
-                     ( #close writer := true
-                     ; addHeader writer "Connection" "close"
-                     ))
+            case version of
+              Version.HTTP_1_1 =>
+                ( addHeader writer "Transfer-Encoding" "chunked"
+                ; #chunked writer := true
+                )
+            | Version.HTTP_1_0 =>
+                (#close writer := true; setHeader writer "Connection" "close")
           else
             ()
         (* A handler may have selected chunked framing explicitly, for example
@@ -1405,11 +1404,10 @@ struct
         val () =
           if
             statusHasBody (!(#status writer))
+            andalso not (!(#suppressBody writer))
             andalso writerHasToken writer "Transfer-Encoding" "chunked"
           then #chunked writer := true
           else ()
-        val () =
-          if method = Method.HEAD then #suppressBody writer := true else ()
         val shouldClose =
           !(#close writer) orelse writerHasToken writer "Connection" "close"
           orelse
@@ -1421,12 +1419,18 @@ struct
            | Version.HTTP_1_1 => #requestClose writer)
         val () =
           if shouldClose then
-            (#close writer := true; addHeader writer "Connection" "close")
+            (#close writer := true; setHeader writer "Connection" "close")
           else
             case version of
-              Version.HTTP_1_0 => addHeader writer "Connection" "keep-alive"
+              Version.HTTP_1_0 => setHeader writer "Connection" "keep-alive"
             | Version.HTTP_1_1 => ()
         val headers = #headers writer
+        val () =
+          #declaredLength writer
+          :=
+          (case headersFind "Content-Length" headers of
+             NONE => NONE
+           | SOME value => Int.fromString value)
         val bound = ResponseHeaderDynArray.bound headers
         fun sendHeader i =
           if i > bound then
@@ -1465,9 +1469,27 @@ struct
             (Int.fmt StringCvt.HEX length ^ "\r\n")))
         ; send slice
         ; send (Word8VectorSlice.full (Byte.stringToBytes "\r\n"))
+        ; #bodyBytes writer := !(#bodyBytes writer) + length
         )
       else
-        send slice
+        case !(#declaredLength writer) of
+          NONE =>
+            (send slice; #bodyBytes writer := !(#bodyBytes writer) + length)
+        | SOME declared =>
+            let
+              val written = !(#bodyBytes writer)
+              val remaining = declared - written
+            in
+              if remaining <= 0 then
+                #close writer := true
+              else if length <= remaining then
+                (send slice; #bodyBytes writer := written + length)
+              else
+                ( send (Word8VectorSlice.subslice (slice, 0, SOME remaining))
+                ; #bodyBytes writer := declared
+                ; #close writer := true
+                )
+            end
     end
 
   fun writeResponseBody (writer: response_writer) slice =
@@ -1488,7 +1510,10 @@ struct
     else
       let
         val () =
-          if !status = 200 then addHeader writer "Accept-Ranges" "bytes" else ()
+          if !status = 200 andalso not (writerHasHeader writer "Accept-Ranges") then
+            addHeader writer "Accept-Ranges" "bytes"
+          else
+            ()
         val success = preconditions ()
         val body =
           if !status = 200 then ranges body
@@ -1496,14 +1521,15 @@ struct
           else emptyBody
         val length = Word8Vector.length body
         val () =
-          if method = Method.HEAD andalso !status <> 204 andalso !status <> 304 then
-            setHeader writer "Content-Length" (Int.toString length)
-          else
-            ()
+          if
+            statusHasBody (!status)
+            andalso not (writerHasHeader writer "Content-Length")
+            andalso not (writerHasHeader writer "Transfer-Encoding")
+          then setHeader writer "Content-Length" (Int.toString length)
+          else ()
         val body = if method = Method.HEAD then emptyBody else body
       in
         #prepared writer := true;
-        #lengthHint writer := SOME (Word8Vector.length body);
         writeResponseHeaders writer;
         if statusHasBody (!status) then
           writeResponseBodyRaw writer (Word8VectorSlice.full body)
@@ -1541,9 +1567,10 @@ struct
             ()
           else
             ( if
-                not (!(#wroteBody writer)) andalso not (!(#prepared writer))
-                andalso not (Option.isSome (!(#lengthHint writer)))
-              then #lengthHint writer := SOME 0
+                statusHasBody (!(#status writer))
+                andalso not (writerHasHeader writer "Content-Length")
+                andalso not (writerHasHeader writer "Transfer-Encoding")
+              then setHeader writer "Content-Length" "0"
               else ()
             ; writeResponseHeaders writer
             )
@@ -1553,6 +1580,17 @@ struct
             andalso not (!(#aborted writer))
           then send (Word8VectorSlice.full (Byte.stringToBytes "0\r\n\r\n"))
           else ()
+        val () =
+          case !(#declaredLength writer) of
+            NONE => ()
+          | SOME expected =>
+              if
+                statusHasBody (!(#status writer))
+                andalso not (!(#suppressBody writer))
+                andalso not (!(#chunked writer))
+                andalso !(#bodyBytes writer) <> expected
+              then #close writer := true
+              else ()
         val () = #finished writer := true
       in
         !(#close writer)
@@ -1580,7 +1618,8 @@ struct
       , suppressBody = ref false
       , chunked = ref false
       , close = ref false
-      , lengthHint = ref NONE
+      , declaredLength = ref NONE
+      , bodyBytes = ref 0
       , prepared = ref false
       , wroteBody = ref false
       , finished = ref false
@@ -1706,6 +1745,7 @@ struct
                       (#aborted writer := true; #close writer := true)
                     else
                       ( setStatus writer 500 "Internal Server Error"
+                      ; clearHeaders writer
                       ; writeResponse writer
                           (Byte.stringToBytes "Internal error\n")
                       )

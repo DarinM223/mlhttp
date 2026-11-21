@@ -493,10 +493,12 @@ struct
         end
     end
 
-  (* Conditional requests can turn a 200 into a 304 or 412 before the range is
-     applied, and If-Range decides whether the range applies at all.  Those
-     cases need the complete body evaluation, so they fall back to the buffered
-     path.  Multiple ranges need it as well to build the multipart body. *)
+  (* A conditional request without a Range can still be streamed: the server
+     evaluates preconditions from the response headers when it sends them, and
+     [bodySuppressed] tells [serveStream] whether the file read can be skipped.
+     If-Range only matters together with Range, so a range request that also
+     carries any conditional header falls back to the buffered path.  Multiple
+     ranges need it as well to build the multipart body. *)
   fun hasConditionalHeaders request =
     List.exists (fn name => Option.isSome (requestHeader request name))
       [ "if-match"
@@ -507,12 +509,12 @@ struct
       ]
 
   fun servePlan request size =
-    if hasConditionalHeaders request then
-      Buffered
-    else
-      case requestHeader request "range" of
-        NONE => Full
-      | SOME value =>
+    case requestHeader request "range" of
+      NONE => Full
+    | SOME value =>
+        if hasConditionalHeaders request then
+          Buffered
+        else
           (case parseRangeValue value of
              NONE => Full
            | SOME (ranges, count) =>
@@ -525,7 +527,7 @@ struct
                    NONE => Unsatisfiable
                  | SOME range => Partial range)
 
-  fun serveStream writer request file size stream plan =
+  fun serveStream writer file size stream plan =
     let
       val () =
         case plan of
@@ -555,12 +557,14 @@ struct
   (* Returns [NONE] when the request does not name a regular file below the
      root.  Unsafe and malformed targets get a response so they never fall
      through to an application handler.
-
+  
      Files are streamed in chunks with a Content-Length taken from the initial
      stat.  A single byte range, including a suffix range, is streamed with 206
-     Partial Content.  Multiple ranges and conditional requests fall back to
-     loading the file so the server can build the multipart body or evaluate
-     the preconditions against the complete content. *)
+     Partial Content.  Multiple ranges and range requests that also carry
+     conditional headers fall back to loading the file so the server can build
+     the multipart body or evaluate the preconditions before streaming.  Plain
+     conditional requests are streamed and skip the file read when the response
+     is a 304 or 412. *)
   fun tryServe root request target path =
     (case resolveFile root (decodePath target path) of
        NONE => NONE
@@ -590,11 +594,8 @@ struct
                   NONE => NONE
                 | SOME stream =>
                     SOME (fn writer =>
-                      let
-                        val () =
-                          serveStream writer request file size stream plan
-                      in
-                        BinIO.closeIn stream
+                      let val () = serveStream writer file size stream plan
+                      in BinIO.closeIn stream
                       end
                       handle e => (BinIO.closeIn stream handle _ => (); raise e)))
          end)
