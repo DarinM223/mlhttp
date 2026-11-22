@@ -283,7 +283,53 @@ struct
         end
     end
 
-  fun write ((ssl: ssl), slice) =
+  fun writeArr ((ssl: ssl), slice) =
+    let
+      val {raw, writeScratch, ...} = ssl
+      val length = Int.min (Word8ArraySlice.length slice, maxRecordSize)
+    in
+      if length <= 0 then
+        0
+      else
+        let
+          val (src, start, _) = Word8ArraySlice.base slice
+          val i = ref 0
+          val () =
+            while !i < length do
+              ( M.set8 (writeScratch, Word.fromInt (!i), Word8Array.sub
+                  (src, start + !i))
+              ; i := !i + 1
+              )
+          fun loop () =
+            let
+              val result = SSL_write (raw, writeScratch, length)
+              val error = SSL_get_error (raw, result)
+            in
+              if
+                result > 0
+              then
+                result
+              else if
+                error = errorWantRead orelse error = errorWantWrite
+              then
+                loop ()
+              else if
+                error = errorNone
+              then
+                0
+              else if
+                result = 0
+                andalso (error = errorSyscall orelse error = errorZeroReturn)
+              then
+                0
+              else
+                raise failure "SSL_write"
+            end
+        in
+          loop ()
+        end
+    end
+  fun writeVec ((ssl: ssl), slice) =
     let
       val {raw, writeScratch, ...} = ssl
       val length = Int.min (Word8VectorSlice.length slice, maxRecordSize)

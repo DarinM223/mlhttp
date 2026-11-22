@@ -99,7 +99,7 @@ val () = Socket.connect (clientSocket, boundAddress)
 val clientSsl = Tls.connect (clientContext, clientSocket)
 val request = Byte.stringToBytes
   "GET /tls HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-val () = ignore (OpenSSL.write (clientSsl, Word8VectorSlice.full request))
+val () = ignore (OpenSSL.writeVec (clientSsl, Word8VectorSlice.full request))
 
 val buffer = Word8Array.array (4096, 0w0)
 fun receiveAll () =

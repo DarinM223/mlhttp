@@ -277,29 +277,30 @@ val () =
          val () = writeRepeated growPath #"g" growSize
          val chunks = ref []
          val mutated = ref false
+         fun sender toVector slice =
+           let
+             val text = Byte.bytesToString (toVector slice)
+           in
+             if
+               not (!mutated) andalso String.size text > 0
+               andalso allChars #"g" text
+             then
+               ( mutated := true
+               ; let
+                   val stream = TextIO.openAppend growPath
+                 in
+                   TextIO.output (stream, String.implode
+                     (List.tabulate (50, fn _ => #"G")));
+                   TextIO.closeOut stream
+                 end
+               )
+             else
+               ();
+             chunks := text :: !chunks
+           end
          val writer =
-           Server.makeWriter
-             (fn slice =>
-                let
-                  val text = Byte.bytesToString (Word8VectorSlice.vector slice)
-                in
-                  if
-                    not (!mutated) andalso String.size text > 0
-                    andalso allChars #"g" text
-                  then
-                    ( mutated := true
-                    ; let
-                        val stream = TextIO.openAppend growPath
-                      in
-                        TextIO.output (stream, String.implode
-                          (List.tabulate (50, fn _ => #"G")));
-                        TextIO.closeOut stream
-                      end
-                    )
-                  else
-                    ();
-                  chunks := text :: !chunks
-                end) Method.GET Version.HTTP_1_1
+           Server.makeWriter (sender Word8VectorSlice.vector)
+             (sender Word8ArraySlice.vector) Method.GET Version.HTTP_1_1
          val () = static nextHandler (makeRequest Method.GET "/grow.bin") writer
          val close = Server.finishResponse writer
          val response = TestHttp.parse (String.concat (List.rev (!chunks)))
@@ -316,25 +317,26 @@ val () =
          val () = writeRepeated shrinkPath #"s" shrinkSize
          val chunks = ref []
          val mutated = ref false
+         fun sender toVector slice =
+           let
+             val text = Byte.bytesToString (toVector slice)
+           in
+             if
+               not (!mutated) andalso String.size text > 0
+               andalso allChars #"s" text
+             then
+               ( mutated := true
+               ; let val stream = TextIO.openOut shrinkPath
+                 in TextIO.closeOut stream
+                 end
+               )
+             else
+               ();
+             chunks := text :: !chunks
+           end
          val writer =
-           Server.makeWriter
-             (fn slice =>
-                let
-                  val text = Byte.bytesToString (Word8VectorSlice.vector slice)
-                in
-                  if
-                    not (!mutated) andalso String.size text > 0
-                    andalso allChars #"s" text
-                  then
-                    ( mutated := true
-                    ; let val stream = TextIO.openOut shrinkPath
-                      in TextIO.closeOut stream
-                      end
-                    )
-                  else
-                    ();
-                  chunks := text :: !chunks
-                end) Method.GET Version.HTTP_1_1
+           Server.makeWriter (sender Word8VectorSlice.vector)
+             (sender Word8ArraySlice.vector) Method.GET Version.HTTP_1_1
          val () =
            static nextHandler (makeRequest Method.GET "/shrink.bin") writer
          val close = Server.finishResponse writer
@@ -357,22 +359,67 @@ val () =
          val wholeSuffix = getWith [("range", "bytes=-999")] "/hello.txt"
        in
          expectStatus 206 single;
+         expectHeader "Accept-Ranges" "bytes" single;
          expectBody "hello" single;
          expectHeader "Content-Range" "bytes 0-4/12" single;
          expectHeader "Content-Length" "5" single;
          expectNoHeader "Transfer-Encoding" single;
          expectStatus 206 openEnded;
+         expectHeader "Accept-Ranges" "bytes" openEnded;
          expectBody "world\n" openEnded;
          expectHeader "Content-Range" "bytes 6-11/12" openEnded;
          expectHeader "Content-Length" "6" openEnded;
          expectStatus 206 suffix;
+         expectHeader "Accept-Ranges" "bytes" suffix;
          expectBody "orld\n" suffix;
          expectHeader "Content-Range" "bytes 7-11/12" suffix;
          expectHeader "Content-Length" "5" suffix;
          expectStatus 206 wholeSuffix;
+         expectHeader "Accept-Ranges" "bytes" wholeSuffix;
          expectBody "hello world\n" wholeSuffix;
          expectHeader "Content-Range" "bytes 0-11/12" wholeSuffix;
          expectHeader "Content-Length" "12" wholeSuffix
+       end)) (* ----------------------------------------------- *)
+    (title "Static streams suffix and near-end ranges with 206")
+    (test (fn () =>
+       let
+         val newline = String.str #"\n"
+         val lastByte = getWith [("range", "bytes=-1")] "/large.bin"
+         val nearEnd = getWith [("range", "bytes=199990-")] "/large.bin"
+         val halfSuffix = getWith [("range", "bytes=-100000")] "/large.bin"
+         val smallLast = getWith [("range", "bytes=-1")] "/hello.txt"
+         val smallWhole = getWith [("range", "bytes=-12")] "/hello.txt"
+         val smallNearEnd = getWith [("range", "bytes=10-")] "/hello.txt"
+       in
+         expectStatus 206 lastByte;
+         expectBody "x" lastByte;
+         expectHeader "Accept-Ranges" "bytes" lastByte;
+         expectHeader "Content-Range" "bytes 199999-199999/200000" lastByte;
+         expectHeader "Content-Length" "1" lastByte;
+         expectNoHeader "Transfer-Encoding" lastByte;
+         expectStatus 206 nearEnd;
+         expectBody "xxxxxxxxxx" nearEnd;
+         expectHeader "Accept-Ranges" "bytes" nearEnd;
+         expectHeader "Content-Range" "bytes 199990-199999/200000" nearEnd;
+         expectHeader "Content-Length" "10" nearEnd;
+         expectStatus 206 halfSuffix;
+         expectHeader "Accept-Ranges" "bytes" halfSuffix;
+         expectHeader "Content-Range" "bytes 100000-199999/200000" halfSuffix;
+         expectHeader "Content-Length" "100000" halfSuffix;
+         thatEq int {expect = 100000, actual = String.size (#body halfSuffix)};
+         thatEq bool {expect = true, actual = allChars #"x" (#body halfSuffix)};
+         expectStatus 206 smallLast;
+         expectBody newline smallLast;
+         expectHeader "Content-Range" "bytes 11-11/12" smallLast;
+         expectHeader "Content-Length" "1" smallLast;
+         expectStatus 206 smallWhole;
+         expectBody (String.concat ["hello world", newline]) smallWhole;
+         expectHeader "Content-Range" "bytes 0-11/12" smallWhole;
+         expectHeader "Content-Length" "12" smallWhole;
+         expectStatus 206 smallNearEnd;
+         expectBody (String.concat ["d", newline]) smallNearEnd;
+         expectHeader "Content-Range" "bytes 10-11/12" smallNearEnd;
+         expectHeader "Content-Length" "2" smallNearEnd
        end)) (* ----------------------------------------------- *)
     (title "Static returns 416 for unsatisfiable ranges")
     (test (fn () =>
@@ -505,7 +552,8 @@ val () =
            let
              val writer =
                Server.makeWriter (fn _ => raise Server.ConnectionClosed)
-                 Method.GET Version.HTTP_1_1
+                 (fn _ => raise Server.ConnectionClosed) Method.GET
+                 Version.HTTP_1_1
            in
              ( static nextHandler (makeRequest Method.GET "/large.bin") writer
              ; ()

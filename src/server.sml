@@ -11,7 +11,423 @@ sig
 
   val recvArr: 'a sock * Word8ArraySlice.slice -> int
   val sendVec: 'a sock * Word8VectorSlice.slice -> int
+  val sendArr: 'a sock * Word8ArraySlice.slice -> int
   val close: 'a sock -> unit
+end
+
+signature BACKING =
+sig
+  type elem
+  type t
+  val fromList: elem list -> t
+end
+
+signature SLICE =
+sig
+  structure Backing: BACKING
+  type slice
+  val length: slice -> int
+  val full: Backing.t -> slice
+  val subslice: slice * int * int option -> slice
+end
+
+structure Word8VectorSliceImpl =
+struct
+  open Word8VectorSlice
+  structure Backing = struct open Word8Vector type t = vector end
+end
+structure Word8ArraySliceImpl =
+struct
+  open Word8ArraySlice
+  structure Backing = struct open Word8Array type t = array end
+end
+
+signature SENDER_REQS =
+sig
+  structure Slice: SLICE
+  type 'a sock
+  val send: 'a sock * Slice.slice -> int
+  exception ConnectionClosed
+end
+
+functor SenderFn(Reqs: SENDER_REQS) =
+struct
+  open Reqs
+
+  fun sendAll socket slice =
+    let
+      val totalLength = Slice.length slice
+      fun loop slice =
+        if Slice.length slice = 0 then
+          ()
+        else
+          let
+            val sent = send (socket, slice)
+          in
+            if sent <= 0 then raise ConnectionClosed
+            else loop (Slice.subslice (slice, sent, NONE))
+          end
+    in
+      loop slice
+    end
+end
+
+structure Utils =
+struct
+  fun trim str =
+    let
+      val ss = Substring.full str
+      val ss = Substring.dropl Char.isSpace ss
+      val ss = Substring.dropr Char.isSpace ss
+    in
+      Substring.string ss
+    end
+
+  fun normalize str =
+    String.map Char.toLower (trim str)
+
+  fun httpDate () =
+    Date.fmt "%a, %d %b %Y %H:%M:%S GMT" (Date.fromTimeUniv (Time.now ()))
+
+  fun statusHasBody status =
+    status <> 204 andalso status <> 304
+    andalso not (status >= 100 andalso status < 200)
+end
+
+structure HeaderUtils =
+struct
+  fun nameEquals name (headerName, _) =
+    let
+      val size = String.size name
+    in
+      size = String.size headerName
+      andalso
+      let
+        fun loop i =
+          if
+            i >= size
+          then true
+          else if
+            Char.toLower (String.sub (name, i))
+            = Char.toLower (String.sub (headerName, i))
+          then loop (i + 1)
+          else false
+      in
+        loop 0
+      end
+    end
+
+  fun have name headers =
+    let
+      val bound = ResponseHeaderDynArray.bound headers
+      fun loop i =
+        if i > bound then
+          false
+        else
+          nameEquals name (ResponseHeaderDynArray.sub (headers, i))
+          orelse loop (i + 1)
+    in
+      loop 0
+    end
+
+  fun add name value headers =
+    ResponseHeaderDynArray.update
+      (headers, ResponseHeaderDynArray.bound headers + 1, (name, value))
+
+  (* Replaces the first matching header and drops any later duplicates, so a
+     setHeader after several addHeader calls leaves a single value. *)
+  fun set name value headers =
+    let
+      val bound = ResponseHeaderDynArray.bound headers
+      val replaced = ref false
+      val out = ref 0
+      fun loop i =
+        if i > bound then
+          ( ResponseHeaderDynArray.truncate (headers, !out)
+          ; if !replaced then ()
+            else ResponseHeaderDynArray.update (headers, !out, (name, value))
+          )
+        else
+          let
+            val entry = ResponseHeaderDynArray.sub (headers, i)
+          in
+            if nameEquals name entry then
+              ( if !replaced then
+                  ()
+                else
+                  ( ResponseHeaderDynArray.update (headers, !out, (name, value))
+                  ; replaced := true
+                  ; out := !out + 1
+                  )
+              ; loop (i + 1)
+              )
+            else
+              ( ResponseHeaderDynArray.update (headers, !out, entry)
+              ; out := !out + 1
+              ; loop (i + 1)
+              )
+          end
+    in
+      loop 0
+    end
+
+  fun remove name headers =
+    let
+      val bound = ResponseHeaderDynArray.bound headers
+      val out = ref 0
+      fun loop i =
+        if i > bound then
+          ResponseHeaderDynArray.truncate (headers, !out)
+        else
+          let
+            val entry = ResponseHeaderDynArray.sub (headers, i)
+          in
+            if nameEquals name entry then
+              loop (i + 1)
+            else
+              ( ResponseHeaderDynArray.update (headers, !out, entry)
+              ; out := !out + 1
+              ; loop (i + 1)
+              )
+          end
+    in
+      loop 0
+    end
+
+  fun find name headers =
+    let
+      val bound = ResponseHeaderDynArray.bound headers
+      fun loop i =
+        if i > bound then
+          NONE
+        else
+          let
+            val (headerName, value) = ResponseHeaderDynArray.sub (headers, i)
+          in
+            if nameEquals name (headerName, value) then SOME value
+            else loop (i + 1)
+          end
+    in
+      loop 0
+    end
+
+  fun haveToken headers name token =
+    let
+      val bound = ResponseHeaderDynArray.bound headers
+      fun loop i =
+        if i > bound then
+          false
+        else
+          let
+            val (headerName, value) = ResponseHeaderDynArray.sub (headers, i)
+          in
+            (nameEquals name (headerName, value)
+             andalso
+             List.exists (fn part => Utils.normalize part = token)
+               (String.fields (fn ch => ch = #",") value)) orelse loop (i + 1)
+          end
+    in
+      loop 0
+    end
+end
+
+structure ResponseWriter =
+struct
+  (* A writable response.  Headers are sent lazily: the first call to
+     [writeResponseBodyVec] or [writeResponseBodyArr]
+     sends them if they have not been sent already, and a
+     later call to [writeResponseHeaders] is a no-op.  This allows a handler to
+     stream a body without first materializing it in memory. *)
+  type t =
+    { sendVec: Word8VectorSlice.slice -> unit
+    , sendArr: Word8ArraySlice.slice -> unit
+    , method: Method.t
+    , version: Version.t
+    , requestClose: bool
+    , requestKeepAlive: bool
+    , preconditions: unit -> bool
+    , status: int ref
+    , reason: string ref
+    , ranges: Word8Vector.vector -> Word8Vector.vector
+    , headers: ResponseHeaderDynArray.array
+    , headersSent: bool ref
+    , suppressBody: bool ref
+    , chunked: bool ref
+    , close: bool ref
+    , declaredLength: int option ref
+    , bodyBytes: int ref
+    , prepared: bool ref
+    , finished: bool ref
+    , aborted: bool ref
+    }
+
+  fun addHeader (writer: t) name value =
+    HeaderUtils.add name value (#headers writer)
+
+  fun setHeader (writer: t) name value =
+    HeaderUtils.set name value (#headers writer)
+
+  fun removeHeader (writer: t) name =
+    HeaderUtils.remove name (#headers writer)
+
+  fun clearHeaders (writer: t) =
+    ResponseHeaderDynArray.truncate (#headers writer, 0)
+
+  fun hasHeader (writer: t) name =
+    HeaderUtils.have name (#headers writer)
+
+  fun hasToken (writer: t) name token =
+    HeaderUtils.haveToken (#headers writer) name token
+
+  fun setStatus (writer: t) status reason =
+    (#status writer := status; #reason writer := reason)
+
+  fun writeResponseHeaders (writer as {sendVec, method, version, ...}: t) =
+    if !(#headersSent writer) then
+      ()
+    else
+      let
+        val () = #headersSent writer := true
+        val () =
+          if !(#prepared writer) then
+            ()
+          else
+            ( if
+                !(#status writer) = 200
+                andalso not (hasHeader writer "Accept-Ranges")
+              then addHeader writer "Accept-Ranges" "bytes"
+              else ()
+            ; if #preconditions writer () then
+                ()
+              else
+                ( #suppressBody writer := true
+                ; removeHeader writer "Transfer-Encoding"
+                ; if Utils.statusHasBody (!(#status writer)) then
+                    setHeader writer "Content-Length" "0"
+                  else
+                    removeHeader writer "Content-Length"
+                )
+            )
+        val () =
+          if method = Method.HEAD then #suppressBody writer := true else ()
+        val () =
+          if hasHeader writer "Date" then ()
+          else addHeader writer "Date" (Utils.httpDate ())
+        val () =
+          if
+            Utils.statusHasBody (!(#status writer))
+            andalso not (!(#suppressBody writer))
+            andalso not (hasHeader writer "Content-Length")
+            andalso not (hasHeader writer "Transfer-Encoding")
+          then
+            case version of
+              Version.HTTP_1_1 =>
+                ( addHeader writer "Transfer-Encoding" "chunked"
+                ; #chunked writer := true
+                )
+            | Version.HTTP_1_0 =>
+                (#close writer := true; setHeader writer "Connection" "close")
+          else
+            ()
+        (* A handler may have selected chunked framing explicitly, for example
+           when streaming a file without knowing its length up front. *)
+        val () =
+          if
+            Utils.statusHasBody (!(#status writer))
+            andalso not (!(#suppressBody writer))
+            andalso hasToken writer "Transfer-Encoding" "chunked"
+          then #chunked writer := true
+          else ()
+        val shouldClose =
+          !(#close writer) orelse hasToken writer "Connection" "close"
+          orelse
+          (case version of
+             Version.HTTP_1_0 =>
+               not
+                 (#requestKeepAlive writer
+                  orelse hasToken writer "Connection" "keep-alive")
+           | Version.HTTP_1_1 => #requestClose writer)
+        val () =
+          if shouldClose then
+            (#close writer := true; setHeader writer "Connection" "close")
+          else
+            case version of
+              Version.HTTP_1_0 => setHeader writer "Connection" "keep-alive"
+            | Version.HTTP_1_1 => ()
+        val headers = #headers writer
+        val () =
+          #declaredLength writer
+          :=
+          (case HeaderUtils.find "Content-Length" headers of
+             NONE => NONE
+           | SOME value => Int.fromString value)
+        val bound = ResponseHeaderDynArray.bound headers
+        fun sendHeader i =
+          if i > bound then
+            ()
+          else
+            let
+              val (name, value) = ResponseHeaderDynArray.sub (headers, i)
+            in
+              sendVec (Word8VectorSlice.full (Byte.stringToBytes
+                (name ^ ": " ^ value ^ "\r\n")));
+              sendHeader (i + 1)
+            end
+      in
+        sendVec (Word8VectorSlice.full (Byte.stringToBytes
+          ("HTTP/1.1 " ^ Int.toString (!(#status writer)) ^ " "
+           ^ !(#reason writer) ^ "\r\n")));
+        sendHeader 0;
+        sendVec (Word8VectorSlice.full (Byte.stringToBytes "\r\n"))
+      end
+end
+
+functor WriteResponseFn(Slice: SLICE) =
+struct
+  fun writeResponseBodyRaw (send: Slice.slice -> unit)
+    (writer as {sendVec, ...}: ResponseWriter.t) (slice: Slice.slice) =
+    let
+      val () = ResponseWriter.writeResponseHeaders writer
+      val length = Slice.length slice
+    in
+      if length = 0 then
+        ()
+      else if not (Utils.statusHasBody (!(#status writer))) then
+        ()
+      else if !(#suppressBody writer) then
+        ()
+      else if !(#chunked writer) then
+        ( sendVec (Word8VectorSlice.full (Byte.stringToBytes
+            (Int.fmt StringCvt.HEX length ^ "\r\n")))
+        ; send slice
+        ; sendVec (Word8VectorSlice.full (Byte.stringToBytes "\r\n"))
+        ; #bodyBytes writer := !(#bodyBytes writer) + length
+        )
+      else
+        case !(#declaredLength writer) of
+          NONE =>
+            (send slice; #bodyBytes writer := !(#bodyBytes writer) + length)
+        | SOME declared =>
+            let
+              val written = !(#bodyBytes writer)
+              val remaining = declared - written
+            in
+              if remaining <= 0 then
+                #close writer := true
+              else if length <= remaining then
+                (send slice; #bodyBytes writer := written + length)
+              else
+                ( send (Slice.subslice (slice, 0, SOME remaining))
+                ; #bodyBytes writer := declared
+                ; #close writer := true
+                )
+            end
+    end
+
+  fun writeResponseBody (send: Slice.slice -> unit) (writer: ResponseWriter.t)
+    slice =
+    if !(#finished writer) orelse !(#prepared writer) then ()
+    else writeResponseBodyRaw send writer slice
 end
 
 functor TransportServerFn(Transport: TRANSPORT) :>
@@ -55,34 +471,12 @@ struct
     }
 
   (* A writable response.  Headers are sent lazily: the first call to
-     [writeResponseBody] sends them if they have not been sent already, and a
+     [writeResponseBodyVec] or [writeResponseBodyArr]
+     sends them if they have not been sent already, and a
      later call to [writeResponseHeaders] is a no-op.  This allows a handler to
      stream a body without first materializing it in memory. *)
-  type response_writer =
-    { send: Word8VectorSlice.slice -> unit
-    , method: Method.t
-    , version: Version.t
-    , requestClose: bool
-    , requestKeepAlive: bool
-    , preconditions: unit -> bool
-    , ranges: Word8Vector.vector -> Word8Vector.vector
-    , status: int ref
-    , reason: string ref
-    , headers: ResponseHeaderDynArray.array
-    , headersSent: bool ref
-    , suppressBody: bool ref
-    , chunked: bool ref
-    , close: bool ref
-    , declaredLength: int option ref
-    , bodyBytes: int ref
-    , prepared: bool ref
-    , wroteBody: bool ref
-    , finished: bool ref
-    , aborted: bool ref
-    }
-
+  type response_writer = ResponseWriter.t
   type handler = request -> response_writer -> unit
-
   type middleware = handler -> handler
 
   fun init (socket: 'a Transport.sock) : 'a t =
@@ -274,18 +668,6 @@ struct
         end)
     end
 
-  fun trim str =
-    let
-      val ss = Substring.full str
-      val ss = Substring.dropl Char.isSpace ss
-      val ss = Substring.dropr Char.isSpace ss
-    in
-      Substring.string ss
-    end
-
-  fun normalize str =
-    String.map Char.toLower (trim str)
-
   fun headerHasToken ({readBuffer, headers, ...}: 'a t) name token =
     let
       val bound = HeaderDynarray.bound headers
@@ -299,7 +681,7 @@ struct
             if
               header = name
               andalso
-              List.exists (fn part => normalize part = token)
+              List.exists (fn part => Utils.normalize part = token)
                 (String.fields (fn ch => ch = #",")
                    (Span.toString readBuffer value))
             then true
@@ -884,7 +1266,7 @@ struct
     let
       val (size, _) =
         Substring.splitl (fn ch => ch <> #";") (Substring.full line)
-      val size = trim (Substring.string size)
+      val size = Utils.trim (Substring.string size)
     in
       if size = "" then
         raise (BadRequest "empty chunk size")
@@ -975,142 +1357,6 @@ struct
       bodyLen := 0
     end
 
-
-  fun httpDate () =
-    Date.fmt "%a, %d %b %Y %H:%M:%S GMT" (Date.fromTimeUniv (Time.now ()))
-
-  fun headerNameEquals name (headerName, _) =
-    let
-      val size = String.size name
-    in
-      size = String.size headerName
-      andalso
-      let
-        fun loop i =
-          if
-            i >= size
-          then true
-          else if
-            Char.toLower (String.sub (name, i))
-            = Char.toLower (String.sub (headerName, i))
-          then loop (i + 1)
-          else false
-      in
-        loop 0
-      end
-    end
-
-  fun headersHave name headers =
-    let
-      val bound = ResponseHeaderDynArray.bound headers
-      fun loop i =
-        if i > bound then
-          false
-        else
-          headerNameEquals name (ResponseHeaderDynArray.sub (headers, i))
-          orelse loop (i + 1)
-    in
-      loop 0
-    end
-
-  fun headersAdd name value headers =
-    ResponseHeaderDynArray.update
-      (headers, ResponseHeaderDynArray.bound headers + 1, (name, value))
-
-  fun headersSet name value headers =
-    let
-      val bound = ResponseHeaderDynArray.bound headers
-      fun loop i =
-        if i > bound then
-          ResponseHeaderDynArray.update (headers, bound + 1, (name, value))
-        else if headerNameEquals name (ResponseHeaderDynArray.sub (headers, i)) then
-          ResponseHeaderDynArray.update (headers, i, (name, value))
-        else
-          loop (i + 1)
-    in
-      loop 0
-    end
-
-  fun headersRemove name headers =
-    let
-      val bound = ResponseHeaderDynArray.bound headers
-      val out = ref 0
-      fun loop i =
-        if i > bound then
-          ResponseHeaderDynArray.truncate (headers, !out)
-        else
-          let
-            val entry = ResponseHeaderDynArray.sub (headers, i)
-          in
-            if headerNameEquals name entry then
-              loop (i + 1)
-            else
-              ( ResponseHeaderDynArray.update (headers, !out, entry)
-              ; out := !out + 1
-              ; loop (i + 1)
-              )
-          end
-    in
-      loop 0
-    end
-
-  fun headersFind name headers =
-    let
-      val bound = ResponseHeaderDynArray.bound headers
-      fun loop i =
-        if i > bound then
-          NONE
-        else
-          let
-            val (headerName, value) = ResponseHeaderDynArray.sub (headers, i)
-          in
-            if headerNameEquals name (headerName, value) then SOME value
-            else loop (i + 1)
-          end
-    in
-      loop 0
-    end
-
-  fun headersHaveToken headers name token =
-    let
-      val bound = ResponseHeaderDynArray.bound headers
-      fun loop i =
-        if i > bound then
-          false
-        else
-          let
-            val (headerName, value) = ResponseHeaderDynArray.sub (headers, i)
-          in
-            (headerNameEquals name (headerName, value)
-             andalso
-             List.exists (fn part => normalize part = token)
-               (String.fields (fn ch => ch = #",") value)) orelse loop (i + 1)
-          end
-    in
-      loop 0
-    end
-
-  fun addHeader (writer: response_writer) name value =
-    headersAdd name value (#headers writer)
-
-  fun setHeader (writer: response_writer) name value =
-    headersSet name value (#headers writer)
-
-  fun removeHeader (writer: response_writer) name =
-    headersRemove name (#headers writer)
-
-  fun clearHeaders (writer: response_writer) =
-    ResponseHeaderDynArray.truncate (#headers writer, 0)
-
-  fun writerHasHeader writer name =
-    headersHave name (#headers writer)
-
-  fun writerHasToken writer name token =
-    headersHaveToken (#headers writer) name token
-
-  fun setStatus (writer: response_writer) status reason =
-    (#status writer := status; #reason writer := reason)
-
   fun parseResponseValue parser value =
     let
       val len = String.size value
@@ -1121,7 +1367,7 @@ struct
     end
 
   fun headerDate headers name =
-    case headersFind name headers of
+    case HeaderUtils.find name headers of
       NONE => NONE
     | SOME value =>
         (SOME
@@ -1129,7 +1375,7 @@ struct
         handle Parser.Error _ => NONE
 
   fun headerEntityTag headers =
-    case headersFind "ETag" headers of
+    case HeaderUtils.find "ETag" headers of
       NONE => NONE
     | SOME value =>
         (SOME
@@ -1151,8 +1397,8 @@ struct
         fun fail () =
           ( status := 412
           ; reason := "Precondition Failed"
-          ; headersRemove "Content-Length" headers
-          ; headersRemove "Content-Range" headers
+          ; HeaderUtils.remove "Content-Length" headers
+          ; HeaderUtils.remove "Content-Range" headers
           ; false
           )
       in
@@ -1168,9 +1414,9 @@ struct
               if method = Method.GET orelse method = Method.HEAD then
                 ( status := 304
                 ; reason := "Not Modified"
-                ; headersRemove "Content-Length" headers
-                ; headersRemove "Content-Type" headers
-                ; headersRemove "Content-Range" headers
+                ; HeaderUtils.remove "Content-Length" headers
+                ; HeaderUtils.remove "Content-Type" headers
+                ; HeaderUtils.remove "Content-Range" headers
                 ; false
                 )
               else
@@ -1213,9 +1459,9 @@ struct
               | UnsatisfiableRangeArray =>
                   ( status := 416
                   ; reason := "Range Not Satisfiable"
-                  ; headersSet "Content-Range" ("bytes */" ^ Int.toString total)
-                      headers
-                  ; headersRemove "Content-Length" headers
+                  ; HeaderUtils.set "Content-Range"
+                      ("bytes */" ^ Int.toString total) headers
+                  ; HeaderUtils.remove "Content-Length" headers
                   ; emptyBody
                   )
               | RangeArray (resolved, 1) =>
@@ -1225,10 +1471,10 @@ struct
                     val () = status := 206
                     val () = reason := "Partial Content"
                     val () =
-                      headersSet "Content-Range" (contentRangeValue total range)
-                        headers
+                      HeaderUtils.set "Content-Range"
+                        (contentRangeValue total range) headers
                     val () =
-                      headersSet "Content-Length"
+                      HeaderUtils.set "Content-Length"
                         (Int.toString (Word8Vector.length part)) headers
                   in
                     part
@@ -1237,7 +1483,7 @@ struct
                   let
                     val boundary = "mlhttp-byteranges-boundary"
                     val contentType =
-                      case headersFind "Content-Type" headers of
+                      case HeaderUtils.find "Content-Type" headers of
                         SOME value => value
                       | NONE => "application/octet-stream"
                     val ending = "--" ^ boundary ^ "--\r\n"
@@ -1297,39 +1543,33 @@ struct
                     val () = status := 206
                     val () = reason := "Partial Content"
                     val () =
-                      headersSet "Content-Type"
+                      HeaderUtils.set "Content-Type"
                         ("multipart/byteranges; boundary=" ^ boundary) headers
-                    val () = headersRemove "Content-Range" headers
+                    val () = HeaderUtils.remove "Content-Range" headers
                     val () =
-                      headersSet "Content-Length"
+                      HeaderUtils.set "Content-Length"
                         (Int.toString (Word8Vector.length multipart)) headers
                   in
                     multipart
                   end
     end
 
-  fun sendAll socket slice =
-    let
-      fun loop slice =
-        if Word8VectorSlice.length slice = 0 then
-          ()
-        else
-          let
-            val sent = Transport.sendVec (socket, slice)
-          in
-            if sent <= 0 then raise ConnectionClosed
-            else loop (Word8VectorSlice.subslice (slice, sent, NONE))
-          end
-    in
-      loop slice
-    end
+  structure SendVec =
+    SenderFn
+      (structure Slice = Word8VectorSliceImpl
+       type 'a sock = 'a Transport.sock
+       val send = Transport.sendVec
+       exception ConnectionClosed = ConnectionClosed)
+  structure SendArr =
+    SenderFn
+      (structure Slice = Word8ArraySliceImpl
+       type 'a sock = 'a Transport.sock
+       val send = Transport.sendArr
+       exception ConnectionClosed = ConnectionClosed)
 
-  fun statusHasBody status =
-    status <> 204 andalso status <> 304
-    andalso not (status >= 100 andalso status < 200)
-
-  fun makeWriter send method version : response_writer =
-    { send = send
+  fun makeWriter sendVec sendArr method version : response_writer =
+    { sendVec = sendVec
+    , sendArr = sendArr
     , method = method
     , version = version
     , requestClose = false
@@ -1346,196 +1586,15 @@ struct
     , declaredLength = ref NONE
     , bodyBytes = ref 0
     , prepared = ref false
-    , wroteBody = ref false
     , finished = ref false
     , aborted = ref false
     }
 
-  fun writeResponseHeaders
-    (writer as {send, method, version, ...}: response_writer) =
-    if !(#headersSent writer) then
-      ()
-    else
-      let
-        val () = #headersSent writer := true
-        val () =
-          if !(#prepared writer) then
-            ()
-          else
-            ( if
-                !(#status writer) = 200
-                andalso not (writerHasHeader writer "Accept-Ranges")
-              then addHeader writer "Accept-Ranges" "bytes"
-              else ()
-            ; if #preconditions writer () then
-                ()
-              else
-                ( #suppressBody writer := true
-                ; removeHeader writer "Transfer-Encoding"
-                ; if statusHasBody (!(#status writer)) then
-                    setHeader writer "Content-Length" "0"
-                  else
-                    removeHeader writer "Content-Length"
-                )
-            )
-        val () =
-          if method = Method.HEAD then #suppressBody writer := true else ()
-        val () =
-          if writerHasHeader writer "Date" then ()
-          else addHeader writer "Date" (httpDate ())
-        val () =
-          if
-            statusHasBody (!(#status writer))
-            andalso not (!(#suppressBody writer))
-            andalso not (writerHasHeader writer "Content-Length")
-            andalso not (writerHasHeader writer "Transfer-Encoding")
-          then
-            case version of
-              Version.HTTP_1_1 =>
-                ( addHeader writer "Transfer-Encoding" "chunked"
-                ; #chunked writer := true
-                )
-            | Version.HTTP_1_0 =>
-                (#close writer := true; setHeader writer "Connection" "close")
-          else
-            ()
-        (* A handler may have selected chunked framing explicitly, for example
-           when streaming a file without knowing its length up front. *)
-        val () =
-          if
-            statusHasBody (!(#status writer))
-            andalso not (!(#suppressBody writer))
-            andalso writerHasToken writer "Transfer-Encoding" "chunked"
-          then #chunked writer := true
-          else ()
-        val shouldClose =
-          !(#close writer) orelse writerHasToken writer "Connection" "close"
-          orelse
-          (case version of
-             Version.HTTP_1_0 =>
-               not
-                 (#requestKeepAlive writer
-                  orelse writerHasToken writer "Connection" "keep-alive")
-           | Version.HTTP_1_1 => #requestClose writer)
-        val () =
-          if shouldClose then
-            (#close writer := true; setHeader writer "Connection" "close")
-          else
-            case version of
-              Version.HTTP_1_0 => setHeader writer "Connection" "keep-alive"
-            | Version.HTTP_1_1 => ()
-        val headers = #headers writer
-        val () =
-          #declaredLength writer
-          :=
-          (case headersFind "Content-Length" headers of
-             NONE => NONE
-           | SOME value => Int.fromString value)
-        val bound = ResponseHeaderDynArray.bound headers
-        fun sendHeader i =
-          if i > bound then
-            ()
-          else
-            let
-              val (name, value) = ResponseHeaderDynArray.sub (headers, i)
-            in
-              send (Word8VectorSlice.full (Byte.stringToBytes
-                (name ^ ": " ^ value ^ "\r\n")));
-              sendHeader (i + 1)
-            end
-      in
-        send (Word8VectorSlice.full (Byte.stringToBytes
-          ("HTTP/1.1 " ^ Int.toString (!(#status writer)) ^ " "
-           ^ !(#reason writer) ^ "\r\n")));
-        sendHeader 0;
-        send (Word8VectorSlice.full (Byte.stringToBytes "\r\n"))
-      end
-
-  fun writeResponseBodyRaw (writer as {send, ...}: response_writer)
-    (slice: Word8VectorSlice.slice) =
-    let
-      val () = writeResponseHeaders writer
-      val () = #wroteBody writer := true
-      val length = Word8VectorSlice.length slice
-    in
-      if length = 0 then
-        ()
-      else if not (statusHasBody (!(#status writer))) then
-        ()
-      else if !(#suppressBody writer) then
-        ()
-      else if !(#chunked writer) then
-        ( send (Word8VectorSlice.full (Byte.stringToBytes
-            (Int.fmt StringCvt.HEX length ^ "\r\n")))
-        ; send slice
-        ; send (Word8VectorSlice.full (Byte.stringToBytes "\r\n"))
-        ; #bodyBytes writer := !(#bodyBytes writer) + length
-        )
-      else
-        case !(#declaredLength writer) of
-          NONE =>
-            (send slice; #bodyBytes writer := !(#bodyBytes writer) + length)
-        | SOME declared =>
-            let
-              val written = !(#bodyBytes writer)
-              val remaining = declared - written
-            in
-              if remaining <= 0 then
-                #close writer := true
-              else if length <= remaining then
-                (send slice; #bodyBytes writer := written + length)
-              else
-                ( send (Word8VectorSlice.subslice (slice, 0, SOME remaining))
-                ; #bodyBytes writer := declared
-                ; #close writer := true
-                )
-            end
-    end
-
-  fun writeResponseBody (writer: response_writer) slice =
-    if !(#finished writer) orelse !(#prepared writer) then ()
-    else writeResponseBodyRaw writer slice
-
-  (* Applies the response semantics that need the complete body and then sends
-     it.  Streaming handlers should use [writeResponseHeaders] and
-     [writeResponseBody] instead. *)
-  fun writeResponse
-    (writer as {method, status, preconditions, ranges, ...}: response_writer)
-    (body: Word8Vector.vector) =
-    if
-      !(#finished writer) orelse !(#prepared writer)
-      orelse !(#headersSent writer)
-    then
-      ()
-    else
-      let
-        val () =
-          if !status = 200 andalso not (writerHasHeader writer "Accept-Ranges") then
-            addHeader writer "Accept-Ranges" "bytes"
-          else
-            ()
-        val success = preconditions ()
-        val body =
-          if !status = 200 then ranges body
-          else if success then body
-          else emptyBody
-        val length = Word8Vector.length body
-        val () =
-          if
-            statusHasBody (!status)
-            andalso not (writerHasHeader writer "Content-Length")
-            andalso not (writerHasHeader writer "Transfer-Encoding")
-          then setHeader writer "Content-Length" (Int.toString length)
-          else ()
-        val body = if method = Method.HEAD then emptyBody else body
-      in
-        #prepared writer := true;
-        writeResponseHeaders writer;
-        if statusHasBody (!status) then
-          writeResponseBodyRaw writer (Word8VectorSlice.full body)
-        else
-          ()
-      end
+  val setStatus = ResponseWriter.setStatus
+  val addHeader = ResponseWriter.addHeader
+  val setHeader = ResponseWriter.setHeader
+  val removeHeader = ResponseWriter.removeHeader
+  val writeResponseHeaders = ResponseWriter.writeResponseHeaders
 
   (* Reports whether the response has been committed, that is whether the
      status line and headers have already been written. Middleware can use this
@@ -1543,11 +1602,15 @@ struct
   fun responseSent (writer: response_writer) =
     !(#headersSent writer)
 
-  (* Reports whether [writeResponseBody] drops data for this response. A
+  (* Reports whether [writeResponseBodyVec] or [writeResponseBodyArr]
+     drops data for this response. A
      streaming handler can check this after [writeResponseHeaders] and skip
-     reading the source when the client will not receive the body. *)
+     reading the source when the client will not receive the body.  A response
+     that is already prepared or finished also drops further body writes. *)
   fun bodySuppressed (writer: response_writer) =
-    !(#suppressBody writer) orelse not (statusHasBody (!(#status writer)))
+    !(#suppressBody writer) orelse !(#prepared writer)
+    orelse !(#finished writer)
+    orelse not (Utils.statusHasBody (!(#status writer)))
 
   (* Marks a streamed body as incomplete. The connection is closed after the
      response and a chunked response does not get its terminating chunk, so the
@@ -1557,7 +1620,7 @@ struct
 
   (* Completes a streamed response and reports whether the connection should be
      closed afterwards. *)
-  fun finishResponse (writer as {send, ...}: response_writer) =
+  fun finishResponse (writer as {sendVec, ...}: response_writer) =
     if !(#finished writer) then
       !(#close writer)
     else
@@ -1567,25 +1630,26 @@ struct
             ()
           else
             ( if
-                statusHasBody (!(#status writer))
-                andalso not (writerHasHeader writer "Content-Length")
-                andalso not (writerHasHeader writer "Transfer-Encoding")
-              then setHeader writer "Content-Length" "0"
+                Utils.statusHasBody (!(#status writer))
+                andalso not (ResponseWriter.hasHeader writer "Content-Length")
+                andalso
+                not (ResponseWriter.hasHeader writer "Transfer-Encoding")
+              then ResponseWriter.setHeader writer "Content-Length" "0"
               else ()
-            ; writeResponseHeaders writer
+            ; ResponseWriter.writeResponseHeaders writer
             )
         val () =
           if
             !(#chunked writer) andalso not (!(#suppressBody writer))
             andalso not (!(#aborted writer))
-          then send (Word8VectorSlice.full (Byte.stringToBytes "0\r\n\r\n"))
+          then sendVec (Word8VectorSlice.full (Byte.stringToBytes "0\r\n\r\n"))
           else ()
         val () =
           case !(#declaredLength writer) of
             NONE => ()
           | SOME expected =>
               if
-                statusHasBody (!(#status writer))
+                Utils.statusHasBody (!(#status writer))
                 andalso not (!(#suppressBody writer))
                 andalso not (!(#chunked writer))
                 andalso !(#bodyBytes writer) <> expected
@@ -1596,6 +1660,9 @@ struct
         !(#close writer)
       end
 
+  structure WriteResponseVec = WriteResponseFn(Word8VectorSliceImpl)
+  structure WriteResponseArr = WriteResponseFn(Word8ArraySliceImpl)
+
   fun makeResponseWriter (state as {socket, ...}: 'a t) (request: request) =
     let
       val method = #method request
@@ -1603,7 +1670,8 @@ struct
       val reason = ref "OK"
       val headers = ResponseHeaderDynArray.array (8, ("", ""))
     in
-      { send = sendAll socket
+      { sendVec = SendVec.sendAll socket
+      , sendArr = SendArr.sendAll socket
       , method = method
       , version = #version request
       , requestClose = headerHasToken state Headers.Connection "close"
@@ -1621,17 +1689,22 @@ struct
       , declaredLength = ref NONE
       , bodyBytes = ref 0
       , prepared = ref false
-      , wroteBody = ref false
       , finished = ref false
       , aborted = ref false
       }
     end
 
+  fun writeResponseBodyVec writer =
+    WriteResponseVec.writeResponseBody (#sendVec writer) writer
+  fun writeResponseBodyArr writer =
+    WriteResponseArr.writeResponseBody (#sendArr writer) writer
+
   fun toOutstream chunkSize (writer: response_writer) : BinIO.outstream =
     let
       val writeVec = fn slice =>
-        (writeResponseBody writer slice; Word8VectorSlice.length slice)
-      val writeArr = writeVec o Word8VectorSlice.full o Word8ArraySlice.vector
+        (writeResponseBodyVec writer slice; Word8VectorSlice.length slice)
+      val writeArr = fn slice =>
+        (writeResponseBodyArr writer slice; Word8ArraySlice.length slice)
       val writer = BinPrimIO.WR
         { name = "response_writer_outstream"
         , chunkSize = chunkSize
@@ -1653,13 +1726,61 @@ struct
       BinIO.mkOutstream streamOut
     end
 
+  (* Applies the response semantics that need the complete body and then sends
+     it.  Streaming handlers should use [writeResponseHeaders] and
+     [writeResponseBodyVec] or [writeResponseBodyArr] instead. *)
+  fun writeResponse
+    (writer as {method, status, preconditions, ranges, ...}: response_writer)
+    (body: Word8Vector.vector) =
+    if
+      !(#finished writer) orelse !(#prepared writer)
+      orelse !(#headersSent writer)
+    then
+      ()
+    else
+      let
+        val () =
+          if
+            !status = 200
+            andalso not (ResponseWriter.hasHeader writer "Accept-Ranges")
+          then ResponseWriter.addHeader writer "Accept-Ranges" "bytes"
+          else ()
+        val success = preconditions ()
+        val body =
+          if !status = 200 then ranges body
+          else if success then body
+          else Word8Vector.fromList []
+        val length = Word8Vector.length body
+        val () =
+          if
+            Utils.statusHasBody (!status)
+            andalso not (ResponseWriter.hasHeader writer "Content-Length")
+            andalso not (ResponseWriter.hasHeader writer "Transfer-Encoding")
+          then
+            ResponseWriter.setHeader writer "Content-Length"
+              (Int.toString length)
+          else
+            ()
+        val body =
+          if method = Method.HEAD then Word8Vector.fromList [] else body
+      in
+        #prepared writer := true;
+        ResponseWriter.writeResponseHeaders writer;
+        if Utils.statusHasBody (!status) then
+          WriteResponseVec.writeResponseBodyRaw (#sendVec writer) writer
+            (Word8VectorSlice.full body)
+        else
+          ()
+      end
+
   fun sendError state status reason =
     let
       val body = Byte.stringToBytes (reason ^ "\n")
       val writer =
-        makeWriter (sendAll (#socket state)) Method.GET Version.HTTP_1_1
+        makeWriter (SendVec.sendAll (#socket state))
+          (SendArr.sendAll (#socket state)) Method.GET Version.HTTP_1_1
     in
-      setStatus writer status reason;
+      ResponseWriter.setStatus writer status reason;
       writeResponse writer body
     end
     handle _ => ()
@@ -1710,7 +1831,7 @@ struct
                 else if
                   expectsContinue state
                 then
-                  sendAll (#socket state)
+                  SendVec.sendAll (#socket state)
                     (Word8VectorSlice.full (Byte.stringToBytes
                        "HTTP/1.1 100 Continue\r\n\r\n"))
                 else
@@ -1744,8 +1865,9 @@ struct
                     if !(#headersSent writer) then
                       (#aborted writer := true; #close writer := true)
                     else
-                      ( setStatus writer 500 "Internal Server Error"
-                      ; clearHeaders writer
+                      ( ResponseWriter.setStatus writer 500
+                          "Internal Server Error"
+                      ; ResponseWriter.clearHeaders writer
                       ; writeResponse writer
                           (Byte.stringToBytes "Internal error\n")
                       )
@@ -1848,12 +1970,14 @@ struct
         Router.find router method target
       fun missing matched =
         if matched then
-          ( setStatus writer 405 "Method Not Allowed"
-          ; setHeader writer "Allow" (allowedValue router target)
+          ( ResponseWriter.setStatus writer 405 "Method Not Allowed"
+          ; ResponseWriter.setHeader writer "Allow" (allowedValue router target)
           ; writeResponse writer methodNotAllowedBody
           )
         else
-          (setStatus writer 404 "Not Found"; writeResponse writer notFoundBody)
+          ( ResponseWriter.setStatus writer 404 "Not Found"
+          ; writeResponse writer notFoundBody
+          )
     in
       case dispatch (#method req) of
         Router.Found (handler, context) => handler req context writer
@@ -1892,6 +2016,7 @@ struct
 
     fun recvArr (socket, slice) = Socket.recvArr (socket, slice)
     fun sendVec (socket, slice) = Socket.sendVec (socket, slice)
+    fun sendArr (socket, slice) = Socket.sendArr (socket, slice)
     fun close socket = Socket.close socket
   end
 

@@ -5,7 +5,8 @@ struct
     type 'a sock = OpenSSL.ssl
 
     fun recvArr (ssl, slice) = OpenSSL.read (ssl, slice)
-    fun sendVec (ssl, slice) = OpenSSL.write (ssl, slice)
+    fun sendVec (ssl, slice) = OpenSSL.writeVec (ssl, slice)
+    fun sendArr (ssl, slice) = OpenSSL.writeArr (ssl, slice)
     fun close ssl = OpenSSL.shutdown ssl
   end
 

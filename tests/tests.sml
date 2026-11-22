@@ -162,7 +162,8 @@ struct
       val writer =
         Server.makeWriter
           (fn slice => chunks := Word8VectorSlice.vector slice :: !chunks)
-          method version
+          (fn slice => chunks := Word8ArraySlice.vector slice :: !chunks) method
+          version
     in
       handler writer;
       ignore (Server.finishResponse writer);

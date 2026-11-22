@@ -159,9 +159,10 @@ such as `/assets/app.js`, strips the query string, and sets `Content-Type`,
 `Last-Modified`, and `X-Content-Type-Options: nosniff`.
 
 Paths are decoded exactly once and validated segment by segment. Dot segments,
-dot-prefixed files (except a top-level `.well-known` directory, which is needed
-for ACME HTTP-01 challenges), encoded `/` or `\`, NUL bytes, and other control
-characters are rejected with `403`; malformed percent escapes get a `400`.
+dot-prefixed files (except a top-level `.well-known` directory, whose entire
+contents are publicly served for ACME HTTP-01 challenges), encoded `/` or `\`,
+NUL bytes, and other control characters are rejected with `403`; malformed
+percent escapes get a `400`.
 Symbolic links are
 resolved and must still point inside the root, so a link cannot be used to read
 outside the served directory. Directory entries are never listed.
@@ -239,10 +240,10 @@ val addHeader : response_writer -> string -> string -> unit
 val removeHeader : response_writer -> string -> unit
 ```
 
-`setHeader` adds the header if it is not present yet and replaces an existing
-value otherwise. `addHeader` always appends, so it can emit repeated headers
-such as multiple `Set-Cookie` fields. `removeHeader` removes every value for the
-header:
+`setHeader` adds the header if it is not present yet and otherwise replaces its
+value, dropping any later duplicates. `addHeader` always appends, so it can emit
+repeated headers such as multiple `Set-Cookie` fields. `removeHeader` removes
+every value for the header:
 
 ```sml
 Server.setStatus writer 418 "I'm a Teapot"
@@ -263,10 +264,11 @@ Server.writeResponse writer (Byte.stringToBytes "short and stout\n")
 
 `writeResponse` marks the response as complete and sends it, adding
 `Content-Length` from the body. The server adds `Date` automatically. After
-`writeResponse`, later calls to `writeResponse` or `writeResponseBody` are
+`writeResponse`, later calls to `writeResponse`, `writeResponseBodyVec` or
+`writeResponseBodyArr` are
 ignored rather than appending bytes behind an already-declared body. After an
-explicit `writeResponseHeaders` call, `writeResponseBody` remains valid and is
-how a streaming handler sends its body.
+explicit `writeResponseHeaders` call, `writeResponseBodyVec` and `writeResponseBodyArr`
+remain valid and is how a streaming handler sends its body.
 
 Middleware can check whether an inner handler already responded before writing
 a fallback:
@@ -288,7 +290,9 @@ val bodySuppressed : response_writer -> bool
 
 When it returns true, writing to the writer is harmless but the data is
 discarded. Handlers that read from a file or generate data incrementally can
-check it after `writeResponseHeaders` and skip that work entirely.
+check it after `writeResponseHeaders` and skip that work entirely. It also
+returns true after `writeResponse` has prepared the response or after
+`finishResponse` has completed it.
 
 `handleConnection` also applies HTTP semantics that do not need to be handled by
 the application:
@@ -317,7 +321,8 @@ write to the writer in chunks instead:
 
 ```sml
 val writeResponseHeaders : response_writer -> unit
-val writeResponseBody : response_writer -> Word8VectorSlice.slice -> unit
+val writeResponseBodyVec : response_writer -> Word8VectorSlice.slice -> unit
+val writeResponseBodyArr : response_writer -> Word8ArraySlice.slice -> unit
 ```
 
 Set the status and headers on the writer, then write the body in chunks:
@@ -331,7 +336,7 @@ fun handler (request: Server.request) (writer: Server.response_writer) =
     val () =
       List.app
         (fn line =>
-           Server.writeResponseBody writer
+           Server.writeResponseBodyVec writer
              (Word8VectorSlice.full (Byte.stringToBytes line)))
         ["one\n", "two\n", "three\n"]
   in
@@ -340,15 +345,16 @@ fun handler (request: Server.request) (writer: Server.response_writer) =
 ```
 
 `writeResponseHeaders` sends the status line and headers. Calling it after the
-body has started does nothing. `writeResponseBody` sends the headers first if
+body has started does nothing. `writeResponseBodyVec` and `writeResponseBodyArr`
+send the headers first if
 they have not been sent yet, so an explicit `writeResponseHeaders` call is
 optional.
 
 If no `Content-Length` is set, an HTTP/1.1 response uses
 `Transfer-Encoding: chunked`; an HTTP/1.0 response is closed after the body.
 Statuses that must not carry a body, such as `204`, `304`, and `1xx`, suppress
-streamed data even if `writeResponseBody` is called. A `HEAD` response does not
-add message framing that is only needed to delimit a body.
+streamed data even if `writeResponseBodyVec` or `writeResponseBodyArr`
+is called. A `HEAD` response does not add message framing that is only needed to delimit a body.
 
 When a handler declares `Content-Length`, the server counts the bytes written
 and refuses to send more than the declared amount. If the response is finished
@@ -388,8 +394,8 @@ For code that expects a `BinIO.outstream`, `toOutstream` adapts the writer:
 val toOutstream : int -> response_writer -> BinIO.outstream
 ```
 
-Bytes written to the returned stream are sent with `writeResponseBody`, and
-closing the stream finishes the response.
+Bytes written to the returned stream are sent with `writeResponseBodyVec` or
+`writeResponseBodyArr`, and closing the stream finishes the response.
 
 `StaticFn` streams files in chunks without reading them into memory first.
 Streamed files use `Content-Length` from the initial `stat` rather than
@@ -398,11 +404,18 @@ advertised number of bytes is sent; if it shrinks, the server aborts the
 response and closes the connection so the client sees a truncated body instead
 of a length mismatch on a reused connection. A `HEAD` request still reports the
 size from the file's metadata without sending a body. Single, open-ended, and
-suffix `Range` requests are streamed with `206 Partial Content`; multiple
-ranges and range requests that also carry conditional headers fall back to
-reading the file so the server can build the multipart body or apply the
-preconditions before streaming. A conditional request without a `Range` is
-still streamed: a `304` or `412` suppresses the body before the file is read.
+suffix `Range` requests are streamed with `206 Partial Content`; a partial
+response seeks to its first byte with `lseek` rather than reading the skipped
+prefix. Multiple ranges and range requests that also carry conditional headers
+fall back to reading the file so the server can build the multipart body or
+apply the preconditions before streaming. A conditional request without a
+`Range` is still streamed: a `304` or `412` suppresses the body before the file
+is read.
+
+Each handler returned by applying `Static.middleware` owns reusable path,
+range, and read buffers. Applying the middleware per connection, as
+`handleConnectionWith` does, keeps those buffers private to that connection;
+do not share one returned handler between concurrent connections.
 
 ## Errors
 

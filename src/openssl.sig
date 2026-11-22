@@ -36,7 +36,8 @@ sig
   val accept: ssl -> unit
   val connect: ssl -> unit
   val read: ssl * Word8ArraySlice.slice -> int
-  val write: ssl * Word8VectorSlice.slice -> int
+  val writeVec: ssl * Word8VectorSlice.slice -> int
+  val writeArr: ssl * Word8ArraySlice.slice -> int
   val shutdown: ssl -> unit
   val free: ssl -> unit
 end

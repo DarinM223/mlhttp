@@ -50,18 +50,21 @@ sig
 
   (* Streaming and in-memory responses. *)
   val makeWriter: (Word8VectorSlice.slice -> unit)
+                  -> (Word8ArraySlice.slice -> unit)
                   -> Method.t
                   -> Version.t
                   -> response_writer
   val makeResponseWriter: 'a t -> request -> response_writer
   val writeResponseHeaders: response_writer -> unit
-  val writeResponseBody: response_writer -> Word8VectorSlice.slice -> unit
+  val writeResponseBodyVec: response_writer -> Word8VectorSlice.slice -> unit
+  val writeResponseBodyArr: response_writer -> Word8ArraySlice.slice -> unit
   val writeResponse: response_writer -> Word8Vector.vector -> unit
   val finishResponse: response_writer -> bool
   val responseSent: response_writer -> bool
 
-  (* Reports whether the writer dropped a body because of a HEAD request, a
-     status that cannot carry a body, or a failed precondition. *)
+  (* Reports whether the writer will drop a body because of a HEAD request, a
+     status that cannot carry a body, a failed precondition, or because the
+     response has already been prepared or finished. *)
   val bodySuppressed: response_writer -> bool
 
   (* Marks the response as truncated and forces the connection to close after
@@ -69,7 +72,8 @@ sig
   val abortResponse: response_writer -> unit
 
   val setStatus: response_writer -> int -> string -> unit
-  (* Adds the header if it is not present yet, otherwise replaces its value. *)
+  (* Adds the header if it is not present yet, otherwise replaces its value
+     and drops any later duplicates. *)
   val setHeader: response_writer -> string -> string -> unit
   (* Always appends, so repeated headers such as Set-Cookie can be emitted. *)
   val addHeader: response_writer -> string -> string -> unit

@@ -249,6 +249,7 @@ val () =
            val writer =
              Server.makeWriter
                (fn slice => ignore (Socket.sendVec (accepted, slice)))
+               (fn slice => ignore (Socket.sendArr (accepted, slice)))
                Method.GET Version.HTTP_1_1
            val () = Server.writeResponse writer (Byte.stringToBytes "hello")
            val response = recvUntil client (fn response =>
@@ -275,10 +276,10 @@ val () =
            val () = Server.handleConnection state (fn _ =>
              fn writer =>
                ( Server.setHeader writer "Content-Type" "text/plain"
-               ; Server.writeResponseBody writer
+               ; Server.writeResponseBodyVec writer
                    (Word8VectorSlice.full (Byte.stringToBytes "hello"))
                ; Server.writeResponseHeaders writer
-               ; Server.writeResponseBody writer
+               ; Server.writeResponseBodyVec writer
                    (Word8VectorSlice.full (Byte.stringToBytes " world"))
                ))
            val response = recvUntil client (fn response =>
@@ -918,7 +919,7 @@ val () =
                  ( Server.setHeader writer "ETag" "\"abc\""
                  ; Server.setHeader writer "Transfer-Encoding" "chunked"
                  ; Server.writeResponseHeaders writer
-                 ; Server.writeResponseBody writer
+                 ; Server.writeResponseBodyVec writer
                      (Word8VectorSlice.full (Byte.stringToBytes "hidden"))
                  )
                else
@@ -966,7 +967,7 @@ val () =
                ( Server.setHeader writer "ETag" "\"abc\""
                ; Server.setHeader writer "Transfer-Encoding" "chunked"
                ; Server.writeResponseHeaders writer
-               ; Server.writeResponseBody writer
+               ; Server.writeResponseBodyVec writer
                    (Word8VectorSlice.full (Byte.stringToBytes "hidden"))
                ))
            val response = recvUntil client (fn response =>
@@ -985,12 +986,14 @@ val () =
            thatEq bool
              {expect = false, actual = contains "Content-Length:" response}
          end))) (* ----------------------------------------------- *)
-    (title "bodySuppressed reports HEAD and bodiless statuses")
+    (title "bodySuppressed reports suppressed and bodiless responses")
     (test (fn () =>
        let
          fun suppressed method status =
            let
-             val writer = Server.makeWriter (fn _ => ()) method Version.HTTP_1_1
+             val writer =
+               Server.makeWriter (fn _ => ()) (fn _ => ()) method
+                 Version.HTTP_1_1
              val () = Server.setStatus writer status "Status"
              val () = Server.writeResponseHeaders writer
            in
@@ -1000,7 +1003,19 @@ val () =
          thatEq bool {expect = false, actual = suppressed Method.GET 200};
          thatEq bool {expect = true, actual = suppressed Method.HEAD 200};
          thatEq bool {expect = true, actual = suppressed Method.GET 204};
-         thatEq bool {expect = true, actual = suppressed Method.GET 304}
+         thatEq bool {expect = true, actual = suppressed Method.GET 304};
+         thatEq bool
+           { expect = true
+           , actual =
+               let
+                 val writer =
+                   Server.makeWriter (fn _ => ()) (fn _ => ()) Method.GET
+                     Version.HTTP_1_1
+                 val () = Server.writeResponse writer (Byte.stringToBytes "ok")
+               in
+                 Server.bodySuppressed writer
+               end
+           }
        end)) (* ----------------------------------------------- *)
     (title "Returns multipart body for multiple byte ranges")
     (test (fn () =>
@@ -1049,7 +1064,7 @@ val () =
        let
          val response =
            TestHttp.captureResponse Method.HEAD Version.HTTP_1_1 (fn writer =>
-             Server.writeResponseBody writer
+             Server.writeResponseBodyVec writer
                (Word8VectorSlice.full (Byte.stringToBytes "hello")))
        in
          thatEq string {expect = "", actual = #body response};
@@ -1078,6 +1093,21 @@ val () =
          thatEq bool {expect = true, actual = contains "X-Test: new" raw};
          thatEq bool {expect = false, actual = contains "X-Test: old" raw}
        end)) (* ----------------------------------------------- *)
+    (title "setHeader drops duplicate headers added earlier")
+    (test (fn () =>
+       let
+         val raw = TestHttp.capture Method.GET Version.HTTP_1_1 (fn writer =>
+           ( Server.addHeader writer "Set-Cookie" "a=1"
+           ; Server.addHeader writer "Set-Cookie" "b=2"
+           ; Server.setHeader writer "Set-Cookie" "c=3"
+           ; Server.writeResponse writer (Byte.stringToBytes "ok")
+           ))
+       in
+         thatEq int {expect = 1, actual = countOccurrences "Set-Cookie: " raw};
+         thatEq bool {expect = true, actual = contains "Set-Cookie: c=3" raw};
+         thatEq bool {expect = false, actual = contains "Set-Cookie: a=1" raw};
+         thatEq bool {expect = false, actual = contains "Set-Cookie: b=2" raw}
+       end)) (* ----------------------------------------------- *)
     (title "Aborted chunked response omits the terminating chunk")
     (test (fn () =>
        setupSockets (fn (client, accepted) =>
@@ -1087,7 +1117,7 @@ val () =
              "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
            val () = Server.handleConnection state (fn _ =>
              fn writer =>
-               ( Server.writeResponseBody writer
+               ( Server.writeResponseBodyVec writer
                    (Word8VectorSlice.full (Byte.stringToBytes "partial"))
                ; raise Fail "handler failed after headers"
                ))
@@ -1149,7 +1179,7 @@ val () =
                 TestHttp.captureResponse Method.GET Version.HTTP_1_1
                   (fn writer =>
                      ( Server.setStatus writer status reason
-                     ; Server.writeResponseBody writer
+                     ; Server.writeResponseBodyVec writer
                          (Word8VectorSlice.full (Byte.stringToBytes "leak"))
                      ))
             in
@@ -1174,7 +1204,7 @@ val () =
        let
          val raw = TestHttp.capture Method.GET Version.HTTP_1_1 (fn writer =>
            ( Server.writeResponse writer (Byte.stringToBytes "abc")
-           ; Server.writeResponseBody writer
+           ; Server.writeResponseBodyVec writer
                (Word8VectorSlice.full (Byte.stringToBytes "def"))
            ; Server.writeResponse writer (Byte.stringToBytes "ghi")
            ))
@@ -1218,7 +1248,7 @@ val () =
            ; afterStatus := Server.responseSent writer
            ; Server.writeResponseHeaders writer
            ; afterHeaders := Server.responseSent writer
-           ; Server.writeResponseBody writer
+           ; Server.writeResponseBodyVec writer
                (Word8VectorSlice.full (Byte.stringToBytes "x"))
            ; afterBody := Server.responseSent writer
            ))
@@ -1281,7 +1311,7 @@ val () =
     (test (fn () =>
        let
          val raw = TestHttp.capture Method.GET Version.HTTP_1_1 (fn writer =>
-           Server.writeResponseBody writer
+           Server.writeResponseBodyVec writer
              (Word8VectorSlice.full (Byte.stringToBytes "hello")))
          val response = TestHttp.parse raw
        in
@@ -1299,7 +1329,7 @@ val () =
     (test (fn () =>
        let
          val raw = TestHttp.capture Method.GET Version.HTTP_1_0 (fn writer =>
-           Server.writeResponseBody writer
+           Server.writeResponseBodyVec writer
              (Word8VectorSlice.full (Byte.stringToBytes "hello")))
          val response = TestHttp.parse raw
        in
@@ -1321,9 +1351,9 @@ val () =
          val raw = TestHttp.capture Method.GET Version.HTTP_1_0 (fn writer =>
            ( Server.setHeader writer "Content-Length" "6"
            ; Server.writeResponseHeaders writer
-           ; Server.writeResponseBody writer
+           ; Server.writeResponseBodyVec writer
                (Word8VectorSlice.full (Byte.stringToBytes "one"))
-           ; Server.writeResponseBody writer
+           ; Server.writeResponseBodyVec writer
                (Word8VectorSlice.full (Byte.stringToBytes "two"))
            ))
          val response = TestHttp.parse raw
@@ -1349,9 +1379,10 @@ val () =
          val writer =
            Server.makeWriter
              (fn slice => chunks := Word8VectorSlice.vector slice :: !chunks)
+             (fn slice => chunks := Word8ArraySlice.vector slice :: !chunks)
              Method.GET Version.HTTP_1_1
          val () = Server.setHeader writer "Content-Length" "5"
-         val () = Server.writeResponseBody writer
+         val () = Server.writeResponseBodyVec writer
            (Word8VectorSlice.full (Byte.stringToBytes "abc"))
          val close = Server.finishResponse writer
          val raw = Byte.bytesToString (Word8Vector.concat (List.rev (!chunks)))
@@ -1371,9 +1402,10 @@ val () =
          val writer =
            Server.makeWriter
              (fn slice => chunks := Word8VectorSlice.vector slice :: !chunks)
+             (fn slice => chunks := Word8ArraySlice.vector slice :: !chunks)
              Method.GET Version.HTTP_1_1
          val () = Server.setHeader writer "Content-Length" "3"
-         val () = Server.writeResponseBody writer
+         val () = Server.writeResponseBodyVec writer
            (Word8VectorSlice.full (Byte.stringToBytes "hello"))
          val close = Server.finishResponse writer
          val raw = Byte.bytesToString (Word8Vector.concat (List.rev (!chunks)))
@@ -1394,6 +1426,7 @@ val () =
          val writer =
            Server.makeWriter
              (fn slice => chunks := Word8VectorSlice.vector slice :: !chunks)
+             (fn slice => chunks := Word8ArraySlice.vector slice :: !chunks)
              Method.GET Version.HTTP_1_1
          val stream = Server.toOutstream 1024 writer
          val () = BinIO.output (stream, Byte.stringToBytes "hello")

@@ -6,8 +6,13 @@
    if they contain dot segments, encoded separators, NUL bytes, or control
    characters. Dot-prefixed names are rejected, with a top-level
    [.well-known] as the only exception so that ACME HTTP-01 challenges can be
-   served.  Symlinks are resolved before opening a file and must still point
-   inside the root. *)
+   served; everything below that directory is publicly served.  Symlinks are
+   resolved before opening a file and must still point inside the root.
+
+   Files are streamed from a POSIX file descriptor, so a partial response can
+   seek to the first byte instead of reading and discarding the prefix.  Each
+   handler produced by [middleware] owns one set of reusable decode, range,
+   and read buffers. *)
 functor StaticFn(Server: SERVER) :>
   STATIC
   where type request = Server.request
@@ -18,7 +23,20 @@ struct
   type handler = request -> response_writer -> unit
   type middleware = handler -> handler
 
-  val chunkSize = 65536
+  val chunkSize: Int64.int = 65536
+
+  val initialPathCapacity = 256
+  val initialRangeBytes = 128
+  val initialRanges = 4
+
+  (* Reusable buffers owned by one application of the middleware.  They must
+     not be shared by concurrently running handlers. *)
+  type scratch =
+    { decoded: CharArray.array ref
+    , rangeBytes: Word8Array.array ref
+    , ranges: (Int64.int * Int64.int) array ref
+    , readBuffer: Word8Array.array
+    }
 
   (* Raised for a target that attempts to leave the root directory or access
      a hidden file. *)
@@ -30,9 +48,72 @@ struct
   val forbiddenBody = Byte.stringToBytes "Forbidden\n"
   val badRequestBody = Byte.stringToBytes "Bad Request\n"
 
-  (* The only dot-prefixed name that may be served.  It is needed for ACME
-     HTTP-01 challenges at /.well-known/acme-challenge/<token>. *)
+  (* The only dot-prefixed name that may be served.  Everything below it is
+     public, which is needed for ACME HTTP-01 challenges at
+     /.well-known/acme-challenge/<token>. *)
   val wellKnownSegment = ".well-known"
+
+  fun newScratch () =
+    { decoded = ref (CharArray.array (initialPathCapacity, #"\000"))
+    , rangeBytes = ref (Word8Array.array (initialRangeBytes, 0w0))
+    , ranges = ref (Array.array
+        (initialRanges, (Int64.fromInt ~1, Int64.fromInt ~1)))
+    , readBuffer = Word8Array.array (Int64.toInt chunkSize, 0w0)
+    }
+
+  (* Grow a reusable buffer only when the next request needs more room.  The
+     old contents do not have to be preserved. *)
+  fun nextCapacity current needed initial =
+    Int.max (needed, Int.max (initial, 2 * current))
+
+  fun ensureDecodedCapacity (cell: CharArray.array ref) needed =
+    let
+      val current = !cell
+    in
+      if needed <= CharArray.length current then
+        current
+      else
+        let
+          val size =
+            nextCapacity (CharArray.length current) needed initialPathCapacity
+          val next = CharArray.array (size, #"\000")
+        in
+          cell := next;
+          next
+        end
+    end
+
+  fun ensureWord8Capacity (cell: Word8Array.array ref) initial needed =
+    let
+      val current = !cell
+    in
+      if needed <= Word8Array.length current then
+        current
+      else
+        let
+          val size = nextCapacity (Word8Array.length current) needed initial
+          val next = Word8Array.array (size, 0w0)
+        in
+          cell := next;
+          next
+        end
+    end
+
+  fun ensureRangesCapacity (cell: (Int64.int * Int64.int) array ref) needed =
+    let
+      val current = !cell
+    in
+      if needed <= Array.length current then
+        current
+      else
+        let
+          val size = nextCapacity (Array.length current) needed initialRanges
+          val next = Array.array (size, (Int64.fromInt ~1, Int64.fromInt ~1))
+        in
+          cell := next;
+          next
+        end
+    end
 
   fun isSeparator ch = ch = #"/" orelse ch = #"\\"
 
@@ -76,18 +157,18 @@ struct
     else if ch >= #"A" andalso ch <= #"F" then Char.ord ch - Char.ord #"A" + 10
     else ~1
 
-  (* Decode the path portion of [target] into one reusable character buffer and
-     return the relative path as a single string.  Segments are decoded in
-     place against indices instead of being split into a list of strings.
-     Encoded '/' and '\\' are rejected instead of being turned into separators,
-     so the segment structure that was validated stays intact.  Dot-prefixed
-     names are rejected except for a top-level [.well-known], which is required
-     for ACME HTTP-01 challenges. *)
-  fun decodePath target span =
+  (* Decode the path portion of [target] into the reusable character buffer in
+     [scratch] and return the relative path as a single string.  Segments are
+     decoded in place against indices instead of being split into a list of
+     strings.  Encoded '/' and '\\' are rejected instead of being turned into
+     separators, so the segment structure that was validated stays intact.
+     Dot-prefixed names are rejected except for a top-level [.well-known],
+     which is required for ACME HTTP-01 challenges. *)
+  fun decodePath (scratch: scratch) target span =
     let
       val start = #offset span
       val stop = start + #len span
-      val decoded = CharArray.array (#len span, #"\000")
+      val decoded = ensureDecodedCapacity (#decoded scratch) (#len span)
       val index = ref start
       val offset = ref 0
       fun decodeSegment () =
@@ -318,7 +399,7 @@ struct
     Date.fmt "%a, %d %b %Y %H:%M:%S GMT" (Date.fromTimeUniv time)
 
   fun fileSize info =
-    Int.fromLarge (Position.toLarge (Posix.FileSys.ST.size info))
+    Int64.fromLarge (Position.toLarge (Posix.FileSys.ST.size info))
 
   fun headerNameEquals name headerName =
     String.size name = String.size headerName
@@ -348,8 +429,10 @@ struct
      end)
     handle _ => NONE
 
-  fun openInAttempt path =
-    SOME (BinIO.openIn path)
+  fun openFileAttempt path =
+    SOME
+      (Posix.FileSys.openf
+         (path, Posix.FileSys.O_RDONLY, Posix.FileSys.O.flags []))
     handle _ => NONE
 
   fun configureHeaders writer file =
@@ -365,60 +448,80 @@ struct
      most that many bytes, so a file that grows mid-request cannot overrun the
      declared length.  A file that shrinks is handled by aborting the response,
      which closes the connection. *)
-  fun configureLength writer file size =
+  fun configureLength writer file (size: Int64.int) =
     ( configureHeaders writer file
-    ; Server.setHeader writer "Content-Length" (Int.toString size)
+    ; Server.setHeader writer "Content-Length" (Int64.toString size)
     )
 
   fun contentRange total first last =
-    "bytes " ^ Int.toString first ^ "-" ^ Int.toString last ^ "/"
-    ^ Int.toString total
+    "bytes " ^ Int64.toString first ^ "-" ^ Int64.toString last ^ "/"
+    ^ Int64.toString total
 
-  fun configureRange writer file total {first, last} =
+  fun configureRange writer file (total: Int64.int)
+    {first: Int64.int, last: Int64.int} =
     ( configureHeaders writer file
     ; Server.setStatus writer 206 "Partial Content"
+    ; Server.setHeader writer "Accept-Ranges" "bytes"
     ; Server.setHeader writer "Content-Range" (contentRange total first last)
-    ; Server.setHeader writer "Content-Length" (Int.toString (last - first + 1))
+    ; Server.setHeader writer "Content-Length" (Int64.toString
+        (last - first + 1))
     )
 
-  (* Sends exactly [remaining] bytes.  Returns false when the stream ends
-     early, which means the file shrank after the size was advertised. *)
-  fun streamCount writer stream remaining =
+  fun readInto fd buffer want =
+    Posix.IO.readArr (fd, Word8ArraySlice.slice (buffer, 0, SOME want))
+
+  (* Sends exactly [remaining] bytes.  Returns false when the file ends early,
+     which means it shrank after the size was advertised.  The chunk buffer is
+     reused across reads; only the vector handed to the writer is fresh. *)
+  fun streamCount writer fd buffer (remaining: Int64.int) =
     if remaining <= 0 then
       true
     else
       let
-        val want = Int.min (remaining, chunkSize)
-        val chunk = BinIO.inputN (stream, want)
-        val got = Word8Vector.length chunk
+        val want = Int64.min (remaining, chunkSize)
+        val got = readInto fd buffer (Int64.toInt want)
       in
         if got = 0 then
           false
         else
-          ( Server.writeResponseBody writer (Word8VectorSlice.full chunk)
-          ; streamCount writer stream (remaining - got)
+          ( Server.writeResponseBodyArr writer
+              (Word8ArraySlice.slice (buffer, 0, SOME got))
+          ; streamCount writer fd buffer (remaining - Int64.fromInt got)
           )
       end
 
-  (* Consumes [remaining] bytes without sending them.  This is used to position
-     a stream at the first byte of a range.  The basis does not expose a
-     portable seek on [BinIO.instream], so the skipped bytes are read and
-     discarded. *)
-  fun skipCount stream remaining =
+  (* Consumes [remaining] bytes without sending them, used only when [lseek]
+     is unavailable. *)
+  fun discardCount fd buffer remaining =
     if remaining <= 0 then
       true
     else
       let
-        val want = Int.min (remaining, chunkSize)
-        val chunk = BinIO.inputN (stream, want)
-        val got = Word8Vector.length chunk
+        val want = Int64.min (remaining, chunkSize)
+        val got = readInto fd buffer (Int64.toInt want)
       in
-        got <> 0 andalso skipCount stream (remaining - got)
+        got <> 0 andalso discardCount fd buffer (remaining - Int64.fromInt got)
       end
+
+  (* Position [fd] at [position] with lseek instead of reading and discarding
+     the prefix.  This makes suffix and near-end ranges independent of the file
+     size.  The descriptor normally refers to a regular file; if the platform
+     refuses the seek, fall back to consuming the bytes. *)
+  fun skipTo fd buffer (position: Int64.int) =
+    if position <= 0 then
+      true
+    else
+      (( ignore (Posix.IO.lseek
+           (fd, Position.fromLarge (Int64.toLarge position), Posix.IO.SEEK_SET))
+       ; true
+       )
+       handle
+         OS.SysErr _ => discardCount fd buffer position
+       | Overflow => discardCount fd buffer position)
 
   datatype serve_plan =
     Full
-  | Partial of {first: int, last: int}
+  | Partial of {first: Int64.int, last: Int64.int}
   | Unsatisfiable
   | Buffered
 
@@ -449,13 +552,17 @@ struct
       loop 0 0
     end
 
-  fun parseRangeValue value =
+  (* Pack the Range value into the reusable byte buffer and parse into the
+     reusable range array.  Both are valid only until the next range request
+     handled by the same middleware instance. *)
+  fun parseRangeValue (scratch: scratch) value =
     let
       val length = String.size value
-      val buffer = Word8Array.array (length, 0w0)
+      val buffer =
+        ensureWord8Capacity (#rangeBytes scratch) initialRangeBytes length
       val () = Byte.packString (buffer, 0, Substring.full value)
       val capacity = Int.max (1, countCommas value + 1)
-      val ranges = Array.array (capacity, (~1, ~1))
+      val ranges = ensureRangesCapacity (#ranges scratch) capacity
       val (valid, count) =
         Parser.parseRanges buffer ranges 0 {offset = 0, len = length}
     in
@@ -466,18 +573,18 @@ struct
   (* Mirrors the server's range resolution so that a streamed range selects the
      same bytes as the buffered path.  A negative first component denotes a
      suffix range and a negative last component an open-ended range. *)
-  fun resolveRange size (start, finish) =
+  fun resolveRange (size: Int64.int) (start, finish) =
     let
-      val total = Int64.fromInt size
-      val lastIndex = Int64.fromInt (size - 1)
+      val total = size
+      val lastIndex = Int64.- (size, 1)
     in
       if Int64.< (start, 0) then
         if not (Int64.< (0, finish)) then
           NONE
         else if not (Int64.< (finish, total)) then
-          SOME {first = 0, last = size - 1}
+          SOME {first = 0, last = Int64.- (size, 1)}
         else
-          SOME {first = Int64.toInt (Int64.- (total, finish)), last = size - 1}
+          SOME {first = Int64.- (total, finish), last = Int64.- (size, 1)}
       else if not (Int64.< (start, total)) then
         NONE
       else
@@ -489,7 +596,7 @@ struct
               finish
         in
           if Int64.< (finish, start) then NONE
-          else SOME {first = Int64.toInt start, last = Int64.toInt finish}
+          else SOME {first = start, last = finish}
         end
     end
 
@@ -508,17 +615,17 @@ struct
       , "if-range"
       ]
 
-  fun servePlan request size =
+  fun servePlan (scratch: scratch) request size =
     case requestHeader request "range" of
       NONE => Full
     | SOME value =>
         if hasConditionalHeaders request then
           Buffered
         else
-          (case parseRangeValue value of
+          (case parseRangeValue scratch value of
              NONE => Full
            | SOME (ranges, count) =>
-               if size = 0 then
+               if size = Int64.fromInt 0 then
                  Unsatisfiable
                else if count <> 1 then
                  Buffered
@@ -527,7 +634,7 @@ struct
                    NONE => Unsatisfiable
                  | SOME range => Partial range)
 
-  fun serveStream writer file size stream plan =
+  fun serveStream writer file (size: Int64.int) fd buffer plan =
     let
       val () =
         case plan of
@@ -535,7 +642,7 @@ struct
             ( configureLength writer file size
             ; Server.writeResponseHeaders writer
             ; if Server.bodySuppressed writer then ()
-              else if streamCount writer stream size then ()
+              else if streamCount writer fd buffer size then ()
               else Server.abortResponse writer
             )
         | Partial {first, last} =>
@@ -543,8 +650,8 @@ struct
             ; Server.writeResponseHeaders writer
             ; if Server.bodySuppressed writer then
                 ()
-              else if skipCount stream first then
-                if streamCount writer stream (last - first + 1) then ()
+              else if skipTo fd buffer first then
+                if streamCount writer fd buffer (last - first + 1) then ()
                 else Server.abortResponse writer
               else
                 Server.abortResponse writer
@@ -565,14 +672,14 @@ struct
      the multipart body or evaluate the preconditions before streaming.  Plain
      conditional requests are streamed and skip the file read when the response
      is a 304 or 412. *)
-  fun tryServe root request target path =
-    (case resolveFile root (decodePath target path) of
+  fun tryServe (scratch: scratch) root request path =
+    (case resolveFile root (decodePath scratch (#target request) path) of
        NONE => NONE
      | SOME (file, info) =>
          let
            val size = fileSize info
          in
-           case servePlan request size of
+           case servePlan scratch request size of
              Buffered =>
                (case readFileAttempt file of
                   NONE => NONE
@@ -586,18 +693,22 @@ struct
                  ( configureHeaders writer file
                  ; Server.setStatus writer 416 "Range Not Satisfiable"
                  ; Server.setHeader writer "Content-Range"
-                     ("bytes */" ^ Int.toString size)
+                     ("bytes */" ^ Int64.toString size)
                  ; Server.writeResponse writer (Word8Vector.fromList [])
                  ))
            | plan =>
-               (case openInAttempt file of
+               (case openFileAttempt file of
                   NONE => NONE
-                | SOME stream =>
+                | SOME fd =>
                     SOME (fn writer =>
-                      let val () = serveStream writer file size stream plan
-                      in BinIO.closeIn stream
+                      let
+                        val () =
+                          serveStream writer file size fd (#readBuffer scratch)
+                            plan
+                      in
+                        Posix.IO.close fd
                       end
-                      handle e => (BinIO.closeIn stream handle _ => (); raise e)))
+                      handle e => (Posix.IO.close fd handle _ => (); raise e)))
          end)
     handle
       UnsafePath =>
@@ -614,20 +725,29 @@ struct
   fun middleware rootPath =
     let
       val root = canonicalRoot rootPath
-      fun dispatch (next: handler) (request: request) (writer: response_writer) =
-        if #method request <> Method.GET andalso #method request <> Method.HEAD then
-          next request writer
-        else
-          case classifyTarget (#target request) of
-            Skip => next request writer
-          | BadTarget =>
-              ( Server.setStatus writer 400 "Bad Request"
-              ; Server.writeResponse writer badRequestBody
-              )
-          | Target path =>
-              (case tryServe root request (#target request) path of
-                 NONE => next request writer
-               | SOME serve => serve writer)
+      fun dispatch (next: handler) =
+        let
+          val scratch = newScratch ()
+          fun handleRequest (request: request) (writer: response_writer) =
+            if
+              #method request <> Method.GET
+              andalso #method request <> Method.HEAD
+            then
+              next request writer
+            else
+              case classifyTarget (#target request) of
+                Skip => next request writer
+              | BadTarget =>
+                  ( Server.setStatus writer 400 "Bad Request"
+                  ; Server.writeResponse writer badRequestBody
+                  )
+              | Target path =>
+                  (case tryServe scratch root request path of
+                     NONE => next request writer
+                   | SOME serve => serve writer)
+        in
+          handleRequest
+        end
     in
       dispatch
     end
