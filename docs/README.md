@@ -1,8 +1,6 @@
 # mlhttp documentation
 
-`mlhttp` is a small HTTP/1.1 server library for Standard ML. It is designed
-around reusable buffers and spans rather than intermediate strings, and keeps
-the normal request path allocation-light.
+`mlhttp` is a small HTTP/1.1 server library for Standard ML.
 
 The server code is parameterized by a transport. The same HTTP implementation
 can therefore run over:
@@ -63,3 +61,11 @@ library.
 
 If you do not need TLS, use `mlhttp-portable.mlb` and omit the OpenSSL linker
 options.
+
+## AI Usage
+
+Almost all of the server and static file handling was generated with LLM agents.
+Some of the HTTP parsing was also generated with LLM agents. The parts that
+were manually written used [httpz](https://github.com/avsm/httpz) (an LLM generated project) as a reference
+and used web based LLMs like Gemini and GPT-6 Luna for referencing the HTTP
+specification.
