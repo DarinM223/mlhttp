@@ -164,7 +164,7 @@ struct
      separators, so the segment structure that was validated stays intact.
      Dot-prefixed names are rejected except for a top-level [.well-known],
      which is required for ACME HTTP-01 challenges. *)
-  fun decodePath (scratch: scratch) target span =
+  fun decodePath (scratch: scratch) target (span: Span.t) =
     let
       val start = #offset span
       val stop = start + #len span

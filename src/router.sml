@@ -83,8 +83,8 @@ struct
     | methodIndex Method.TRACE = 7
     | methodIndex Method.PATCH = 8
 
-  val wildcardByte = 0w0
-  val delimiterByte = Byte.charToByte #"/"
+  val wildcardByte: Word8.word = 0w0
+  val delimiterByte: Word8.word = Byte.charToByte #"/"
   val defaultCapture = {start = 0, len = 0}
   val initialCapacity = 8
 

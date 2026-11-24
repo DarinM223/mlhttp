@@ -8,8 +8,8 @@ end
 
 functor ParseInt(IntN: INTEGER) =
 struct
-  val zero = Byte.charToByte #"0"
-  val nine = Byte.charToByte #"9"
+  val zero: Word8.word = Byte.charToByte #"0"
+  val nine: Word8.word = Byte.charToByte #"9"
 
   fun bounded buffer {startPos: int, endPos: int} : IntN.int option * int =
     let
@@ -495,8 +495,8 @@ struct
 
     fun parseTwoDigit buffer pos =
       let
-        val d1 = peekByteUnsafe buffer pos
-        val d2 = peekByteUnsafe buffer (pos + 1)
+        val d1: Word8.word = peekByteUnsafe buffer pos
+        val d2: Word8.word = peekByteUnsafe buffer (pos + 1)
       in
         if d1 >= zero andalso d1 <= nine andalso d2 >= zero andalso d2 <= nine then
           (d1 - zero) * 0w10 + (d2 - zero)
@@ -505,19 +505,24 @@ struct
       end
     fun parseFourDigit buffer pos : Word16.word =
       let
-        val d1 = peekByteUnsafe buffer pos
-        val d2 = peekByteUnsafe buffer (pos + 1)
-        val d3 = peekByteUnsafe buffer (pos + 2)
-        val d4 = peekByteUnsafe buffer (pos + 3)
-        val u16 = Word16.fromLarge o Word8.toLarge
+        val d1: Word8.word = peekByteUnsafe buffer pos
+        val d2: Word8.word = peekByteUnsafe buffer (pos + 1)
+        val d3: Word8.word = peekByteUnsafe buffer (pos + 2)
+        val d4: Word8.word = peekByteUnsafe buffer (pos + 3)
+        val u16: Word8.word -> Word16.word = Word16.fromLarge o Word8.toLarge
       in
         if
           d1 >= zero andalso d1 <= nine andalso d2 >= zero andalso d2 <= nine
           andalso d3 >= zero andalso d3 <= nine andalso d4 >= zero
           andalso d4 <= nine
         then
-          u16 (d1 - zero) * 0w1000 + u16 (d2 - zero) * 0w100
-          + u16 (d3 - zero) * 0w10 + u16 (d4 - zero)
+          let
+            open Word16
+          in
+            u16 (Word8.- (d1, zero)) * fromInt 1000
+            + u16 (Word8.- (d2, zero)) * fromInt 100
+            + u16 (Word8.- (d3, zero)) * fromInt 10 + u16 (Word8.- (d4, zero))
+          end
         else
           raise (Error Malformed)
       end

@@ -439,9 +439,9 @@ struct
   val chunkSize = 1024
   val bufferSize = chunkSize * 4
 
-  val cr = 0w13
-  val lf = 0w10
-  val comma = 0w44
+  val cr: Word8.word = 0w13
+  val lf: Word8.word = 0w10
+  val comma: Word8.word = 0w44
 
   val emptyBody = Word8Vector.fromList []
   val notFoundBody = Byte.stringToBytes "Not Found\n"
@@ -910,7 +910,9 @@ struct
 
   fun weakETagMatch (a: entity_tag) (b: entity_tag) = #tag a = #tag b
 
-  fun ifMatchConditionSatisfied readBuffer resource condition tags tagCount =
+  fun ifMatchConditionSatisfied (readBuffer: Word8Array.array)
+    (resource: entity_tag option) (condition: Parser.match_cond)
+    (tags: (bool * Span.t) array) (tagCount: int) =
     case (condition, resource) of
       (Parser.Any, _) => Option.isSome resource
     | (Parser.Empty, _) => false
@@ -935,7 +937,9 @@ struct
             loop 0
           end
 
-  fun ifNoneMatchConditionSatisfied readBuffer resource condition tags tagCount =
+  fun ifNoneMatchConditionSatisfied (readBuffer: Word8Array.array)
+    (resource: entity_tag option) (condition: Parser.match_cond)
+    (tags: (bool * Span.t) array) (tagCount: int) =
     case (condition, resource) of
       (Parser.Any, _) => not (Option.isSome resource)
     | (Parser.Empty, _) => true
@@ -1306,7 +1310,7 @@ struct
       loop body
     end
 
-  fun readContentLength (state as {readBuffer, ...}: 'a t) body span =
+  fun readContentLength (state as {readBuffer, ...}: 'a t) body (span: Span.t) =
     let
       val endPos = #offset span + #len span
     in
@@ -1773,7 +1777,7 @@ struct
           ()
       end
 
-  fun sendError state status reason =
+  fun sendError (state: 'a t) status reason =
     let
       val body = Byte.stringToBytes (reason ^ "\n")
       val writer =

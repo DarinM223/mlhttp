@@ -5,3 +5,6 @@ lib/
 tests/tests
 *.basis
 build.sml
+smlnj-lib.mlb
+MLB/
+/run
