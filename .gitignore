@@ -1,4 +1,4 @@
-mlhttp
+/mlhttp
 headergen
 .cm/
 lib/
@@ -7,4 +7,3 @@ tests/tests
 build.sml
 smlnj-lib.mlb
 MLB/
-/run

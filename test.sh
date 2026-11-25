@@ -11,3 +11,7 @@ fi
 if command -v poly >/dev/null 2>&1; then
     ./test_polyml.sh
 fi
+
+if command -v mlkit >/dev/null 2>&1; then
+    ./test_mlkit.sh
+fi

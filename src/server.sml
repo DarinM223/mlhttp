@@ -430,7 +430,7 @@ struct
     else writeResponseBodyRaw send writer slice
 end
 
-functor TransportServerFn(Transport: TRANSPORT) :>
+functor TransportServerFn(Transport: TRANSPORT):
   SERVER
   where type 'a sock = 'a Transport.sock =
 struct
