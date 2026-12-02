@@ -1,6 +1,9 @@
-mlhttp
+/mlhttp
 headergen
 .cm/
 lib/
 tests/tests
 *.basis
+build.sml
+smlnj-lib.mlb
+MLB/

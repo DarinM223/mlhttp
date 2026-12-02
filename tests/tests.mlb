@@ -6,4 +6,7 @@ $(SML_LIB)/basis/basis.mlb
 tests.sml
 generics.sml
 simple.sml
+radix.sml
+router.sml
 server.sml
+static.sml
