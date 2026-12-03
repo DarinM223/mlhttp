@@ -388,10 +388,16 @@ For a complete body where ranges should work, use `writeResponse`:
 Server.writeResponse writer completeBody
 ```
 
-For code that expects a `BinIO.outstream`, `toOutstream` adapts the writer:
+For code that expects a `BinIO.outstream`, `ToOutstreamFn` adapts the writer:
 
 ```sml
-val toOutstream : int -> response_writer -> BinIO.outstream
+structure ToOutstream = ToOutstreamFn(struct
+  structure BinPrimIO = BinPrimIO
+  structure BinIO = BinIO
+  structure Server = Server
+end)
+
+ToOutstream.toOutstream : int -> response_writer -> BinIO.outstream
 ```
 
 Bytes written to the returned stream are sent with `writeResponseBodyVec` or

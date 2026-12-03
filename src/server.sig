@@ -78,7 +78,6 @@ sig
   (* Always appends, so repeated headers such as Set-Cookie can be emitted. *)
   val addHeader: response_writer -> string -> string -> unit
   val removeHeader: response_writer -> string -> unit
-  val toOutstream: int -> response_writer -> BinIO.outstream
 
   (* Middleware helpers. *)
   val applyMiddlewares: middleware list -> middleware
@@ -144,4 +143,30 @@ sig
     -> {etag: entity_tag option, lastModified: Date.date option}
     -> precondition
   val resolveRanges: int -> (Int64.int * Int64.int) list -> range_selection
+end
+
+signature TO_OUTSTREAM_STRUCTS =
+sig
+  structure BinPrimIO: PRIM_IO
+                       where type vector_slice = Word8VectorSlice.slice
+                       where type array_slice = Word8ArraySlice.slice
+  structure BinIO:
+  sig
+    include IMPERATIVE_IO
+            where type StreamIO.vector = Word8Vector.vector
+            where type StreamIO.elem = Word8.word
+            where type StreamIO.reader = BinPrimIO.reader
+            where type StreamIO.writer = BinPrimIO.writer
+            where type StreamIO.pos = BinPrimIO.pos
+    val openIn: string -> instream
+    val openOut: string -> outstream
+    val openAppend: string -> outstream
+  end
+  structure Server: SERVER
+end
+
+signature TO_OUTSTREAM =
+sig
+  include TO_OUTSTREAM_STRUCTS
+  val toOutstream: int -> Server.response_writer -> BinIO.outstream
 end

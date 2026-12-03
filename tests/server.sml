@@ -1428,7 +1428,7 @@ val () =
              (fn slice => chunks := Word8VectorSlice.vector slice :: !chunks)
              (fn slice => chunks := Word8ArraySlice.vector slice :: !chunks)
              Method.GET Version.HTTP_1_1
-         val stream = Server.toOutstream 1024 writer
+         val stream = ToOutstream.toOutstream 1024 writer
          val () = BinIO.output (stream, Byte.stringToBytes "hello")
          val () = BinIO.closeOut stream
          val raw = Byte.bytesToString (Word8Vector.concat (List.rev (!chunks)))

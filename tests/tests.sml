@@ -1,6 +1,11 @@
 structure UnitTest = UnitTestFn(Generic)
 open UnitTest
 structure Server = ServerFn(Socket)
+structure ToOutstream = ToOutstreamFn(struct
+  structure BinPrimIO = BinPrimIO
+  structure BinIO = BinIO
+  structure Server = Server
+end)
 structure TLS = TlsFn(OpenSSL)
 
 (* Helpers for tests that drive a response writer directly instead of going

@@ -1703,33 +1703,6 @@ struct
   fun writeResponseBodyArr writer =
     WriteResponseArr.writeResponseBody (#sendArr writer) writer
 
-  fun toOutstream chunkSize (writer: response_writer) : BinIO.outstream =
-    let
-      val writeVec = fn slice =>
-        (writeResponseBodyVec writer slice; Word8VectorSlice.length slice)
-      val writeArr = fn slice =>
-        (writeResponseBodyArr writer slice; Word8ArraySlice.length slice)
-      val writer = BinPrimIO.WR
-        { name = "response_writer_outstream"
-        , chunkSize = chunkSize
-        , writeVec = SOME writeVec
-        , writeArr = SOME writeArr
-        , writeVecNB = NONE
-        , writeArrNB = NONE
-        , block = NONE
-        , canOutput = NONE
-        , getPos = NONE
-        , setPos = NONE
-        , endPos = NONE
-        , verifyPos = NONE
-        , close = fn () => ignore (finishResponse writer)
-        , ioDesc = NONE
-        }
-      val streamOut = BinIO.StreamIO.mkOutstream (writer, IO.NO_BUF)
-    in
-      BinIO.mkOutstream streamOut
-    end
-
   (* Applies the response semantics that need the complete body and then sends
      it.  Streaming handlers should use [writeResponseHeaders] and
      [writeResponseBodyVec] or [writeResponseBodyArr] instead. *)
@@ -2009,6 +1982,43 @@ struct
 
   fun handleConnectionRouterWith state middleware router =
     handleConnection state (routeRequestWith middleware router)
+end
+
+functor ToOutstreamFn(Structs: TO_OUTSTREAM_STRUCTS): TO_OUTSTREAM =
+struct
+  open Structs
+
+  fun toOutstream chunkSize (responseWriter: Server.response_writer) :
+    BinIO.outstream =
+    let
+      val writeVec = fn slice =>
+        ( Server.writeResponseBodyVec responseWriter slice
+        ; Word8VectorSlice.length slice
+        )
+      val writeArr = fn slice =>
+        ( Server.writeResponseBodyArr responseWriter slice
+        ; Word8ArraySlice.length slice
+        )
+      val writer = BinPrimIO.WR
+        { name = "response_writer_outstream"
+        , chunkSize = chunkSize
+        , writeVec = SOME writeVec
+        , writeArr = SOME writeArr
+        , writeVecNB = NONE
+        , writeArrNB = NONE
+        , block = NONE
+        , canOutput = NONE
+        , getPos = NONE
+        , setPos = NONE
+        , endPos = NONE
+        , verifyPos = NONE
+        , close = fn () => ignore (Server.finishResponse responseWriter)
+        , ioDesc = NONE
+        }
+      val streamOut = BinIO.StreamIO.mkOutstream (writer, IO.NO_BUF)
+    in
+      BinIO.mkOutstream streamOut
+    end
 end
 
 (* Compatibility wrapper for the ordinary socket case. *)
