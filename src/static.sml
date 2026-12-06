@@ -13,11 +13,13 @@
    seek to the first byte instead of reading and discarding the prefix.  Each
    handler produced by [middleware] owns one set of reusable decode, range,
    and read buffers. *)
-functor StaticFn(Server: SERVER) :>
+functor StaticFn(Structs: STATIC_STRUCTS) :>
   STATIC
-  where type request = Server.request
-  and type response_writer = Server.response_writer =
+  where type request = Structs.Server.request
+  and type response_writer = Structs.Server.response_writer =
 struct
+  open Structs
+
   type request = Server.request
   type response_writer = Server.response_writer
   type handler = request -> response_writer -> unit
@@ -664,7 +666,7 @@ struct
   (* Returns [NONE] when the request does not name a regular file below the
      root.  Unsafe and malformed targets get a response so they never fall
      through to an application handler.
-  
+
      Files are streamed in chunks with a Content-Length taken from the initial
      stat.  A single byte range, including a suffix range, is streamed with 206
      Partial Content.  Multiple ranges and range requests that also carry

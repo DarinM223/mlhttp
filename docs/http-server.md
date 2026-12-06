@@ -139,17 +139,33 @@ valid until the next lookup on the same router.
 
 ## Static files and middleware
 
-`StaticFn` builds a static-file middleware from a server structure. The root
-may be absolute or relative and is resolved once when the middleware is
-created:
+`StaticFn` builds a static-file middleware. It takes the server structure and
+the `BinIO` and `Posix` structures used to read and stat files. Passing those
+explicitly allows for it to work with different Basis implementations like Concurrent ML's Basis.
 
 ```sml
 structure Server = ServerFn (Socket)
-structure Static = StaticFn (Server)
+structure Static =
+  StaticFn (struct
+    structure Server = Server
+    structure BinIO = BinIO
+    structure Posix = Posix
+  end)
 
 val files = Static.middleware "public"
 val state = Server.init socket
 Server.handleConnectionWith state files handler
+```
+
+The functor argument has signature `STATIC_STRUCTS`:
+
+```sml
+signature STATIC_STRUCTS =
+sig
+  structure Server: SERVER
+  structure BinIO: BIN_IO
+  structure Posix: POSIX
+end
 ```
 
 The middleware serves `GET` and `HEAD` requests that resolve to a regular file

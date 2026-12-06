@@ -1,13 +1,15 @@
 # Using TLS
 
-TLS support uses OpenSSL through either MLton's C FFI or Poly/ML's `Foreign`
-FFI. The shared OpenSSL API is described by `src/openssl.sig`, with
-implementations in `src/openssl.mlton.sml` and `src/openssl.polyml.sml`. The
-TLS transport/server wrapper lives in `src/tls.sml`.
+TLS support uses OpenSSL through MLton's C FFI, Poly/ML's `Foreign` FFI, or
+MLKit's native FFI. The shared OpenSSL API is described by `src/openssl.sig`,
+with implementations in `src/openssl.mlton.sml`, `src/openssl.polyml.sml`, and
+`src/openssl.mlkit.sml`. The TLS transport/server wrapper lives in
+`src/tls.sml`.
 
-The MLton implementation provides a structure named `OpenSSL`. The Poly/ML
-implementation is a functor named `OpenSSL` that takes the path to the OpenSSL
-shared library. `TlsFn` is a functor over either implementation:
+The MLton and MLKit implementations provide a structure named `OpenSSL`. The
+Poly/ML implementation is a functor named `OpenSSL` that takes the path to the
+OpenSSL shared library. `TlsFn` is a functor over any of these implementations.
+For MLton and MLKit:
 
 ```sml
 structure TLS = TlsFn (OpenSSL)
@@ -34,6 +36,16 @@ structure OpenSSL =
 structure TLS = TlsFn (OpenSSL)
 open TLS
 ```
+
+MLKit programs link OpenSSL through MLKit's `-libs` option:
+
+```sh
+mlkit -o tls-server -libs "m,ssl,crypto" your-program.mlb
+```
+
+The MLKit OpenSSL and TLS tests are built this way by `test_mlkit.sh`. Run
+`build_mlkit_smlnjlib.sh` once before the first MLKit build; see the
+[main documentation](README.md#building) for the full MLKit build steps.
 
 Make sure the OpenSSL development files are installed. On Debian/Ubuntu:
 
@@ -263,9 +275,10 @@ whole response.
 
 ## Notes and limitations
 
-- OpenSSL must be available at build time for MLton and at run time for
-  Poly/ML. Poly/ML programs load the library path passed to the `OpenSSL`
-  functor. Use `mlhttp-portable.mlb` when building without TLS support.
+- OpenSSL must be available at build time for MLton and MLKit and at run time
+  for Poly/ML. Poly/ML programs load the library path passed to the `OpenSSL`
+  functor. Use `mlhttp-portable.mlb` when building with MLton without TLS
+  support; the MLKit build includes the OpenSSL bindings.
 - Handshakes are blocking. Accept and handshake one connection at a time, or
   hand accepted sockets to threads/processes for concurrency.
 - The bindings currently expose the core server/client operations only. There

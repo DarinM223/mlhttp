@@ -1,6 +1,8 @@
 open Generic UnitTest
 
-structure Static = StaticFn(Server)
+structure Static =
+  StaticFn
+    (structure Server = Server structure BinIO = BinIO structure Posix = Posix)
 
 (* -------------------------------------------------------------------------- *)
 (* Test fixture                                                               *)

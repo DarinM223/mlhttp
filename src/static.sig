@@ -1,3 +1,10 @@
+signature STATIC_STRUCTS =
+sig
+  structure Server: SERVER
+  structure BinIO: BIN_IO
+  structure Posix: POSIX
+end
+
 signature STATIC =
 sig
   type request
