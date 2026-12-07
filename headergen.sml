@@ -39,19 +39,29 @@ val () = writeDatatypes (List.filter (fn (_, ty) => ty = "deprecated") headers)
 val () = TextIO.output (out, "(* Obsoleted fields *)\n| ")
 val () = writeDatatypes (List.filter (fn (_, ty) => ty = "obsoleted") headers)
 val () = TextIO.output (out, "| Other\n")
-val () = TextIO.output
-  (out, "\nfun fromSpan buf (span : Span.t) = case #len span of\n")
-fun writeStringChecking [] = TextIO.output (out, "Other\n")
-  | writeStringChecking ((s, _) :: rest) =
-      ( TextIO.output
-          ( out
-          , "if Span.equalString buf span \"" ^ String.map Char.toLower s
-            ^ "\" then " ^ headerToDatatype s ^ "\nelse "
-          )
-      ; writeStringChecking rest
-      )
+fun writeShow headers =
+  let
+    fun go (h, _) =
+      TextIO.output
+        ( out
+        , headerToDatatype h ^ " => \"" ^ String.map Char.toLower h ^ "\"\n | "
+        )
+  in
+    TextIO.output (out, "val show = fn\n");
+    List.app go headers;
+    TextIO.output (out, "Other => \"other\"")
+  end
 fun writeMinSizes headers =
   let
+    fun writeStringChecking [] = TextIO.output (out, "Other\n")
+      | writeStringChecking ((s, _) :: rest) =
+          ( TextIO.output
+              ( out
+              , "if Span.equalString buf span \"" ^ String.map Char.toLower s
+                ^ "\" then " ^ headerToDatatype s ^ "\nelse "
+              )
+          ; writeStringChecking rest
+          )
     val minSize =
       List.foldl
         (fn ((header, _), acc) =>
@@ -69,6 +79,9 @@ fun writeMinSizes headers =
       ; writeMinSizes notFound
       )
   end
+val () = writeShow headers
+val () = TextIO.output
+  (out, "\nfun fromSpan buf (span : Span.t) = case #len span of\n")
 val () = writeMinSizes headers
 val () = TextIO.output (out, "end\n")
 val () = TextIO.closeOut out
