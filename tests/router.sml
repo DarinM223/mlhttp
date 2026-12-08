@@ -169,7 +169,7 @@ val () =
          val () = Router.addHandler router Method.GET "/hello/:name" (fn _ =>
            fn context =>
              fn writer =>
-               ( Server.setHeader writer "Content-Type"
+               ( Server.setHeader writer Headers.Content_Type
                    "text/plain; charset=utf-8"
                ; Server.writeResponse writer (Byte.stringToBytes
                    ("hi " ^ optionOr "?" (Router.param context "name")))
@@ -178,7 +178,7 @@ val () =
            { method = method
            , target = target
            , version = Version.HTTP_1_1
-           , headers = Array.fromList [("host", "localhost")]
+           , headers = Array.fromList [(Headers.Host, "localhost")]
            , body = Byte.stringToBytes ""
            }
          fun dispatch request =

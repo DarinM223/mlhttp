@@ -187,7 +187,7 @@ struct
     in
       ({method = method, target = target, version = version}, pos)
     end
-  fun header buffer pos : {header: Headers.t, value: Span.t} * pos =
+  fun header buffer pos : {header: Headers.t, name: Span.t, value: Span.t} * pos =
     let
       val (name, pos) =
         takeWhile (BufferUtils.isToken o Byte.byteToChar) buffer pos
@@ -209,6 +209,7 @@ struct
       do valueEnd := !valueEnd - 1;
       Span.toLower buffer name;
       ( { header = Headers.fromSpan buffer name
+        , name = name
         , value = {offset = valueStart, len = !valueEnd - valueStart}
         }
       , ctrlfPos + 2

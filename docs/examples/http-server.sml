@@ -13,7 +13,7 @@ fun handler (request: Server.request) (writer: Server.response_writer) =
   let
     val body = Byte.stringToBytes ("Hello from " ^ #target request ^ "\n")
   in
-    Server.setHeader writer "Content-Type" "text/plain; charset=utf-8";
+    Server.setHeader writer Headers.Content_Type "text/plain; charset=utf-8";
     Server.writeResponse writer body
   end
 

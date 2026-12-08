@@ -23,7 +23,7 @@ fun handler (request: TlsServer.request) (writer: TlsServer.response_writer) =
     val body = Byte.stringToBytes
       ("secure hello from " ^ #target request ^ "\n")
   in
-    TlsServer.setHeader writer "Content-Type" "text/plain; charset=utf-8";
+    TlsServer.setHeader writer Headers.Content_Type "text/plain; charset=utf-8";
     TlsServer.writeResponse writer body
   end
 

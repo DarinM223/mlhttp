@@ -403,23 +403,6 @@ struct
   fun fileSize info =
     Int64.fromLarge (Position.toLarge (Posix.FileSys.ST.size info))
 
-  fun headerNameEquals name headerName =
-    String.size name = String.size headerName
-    andalso
-    let
-      fun loop i =
-        if
-          i >= String.size name
-        then true
-        else if
-          Char.toLower (String.sub (name, i))
-          = Char.toLower (String.sub (headerName, i))
-        then loop (i + 1)
-        else false
-    in
-      loop 0
-    end
-
   fun readFileAttempt path =
     (let
        val stream = BinIO.openIn path
@@ -439,9 +422,9 @@ struct
 
   fun configureHeaders writer file =
     ( Server.setStatus writer 200 "OK"
-    ; Server.setHeader writer "Content-Type" (contentType file)
-    ; Server.setHeader writer "X-Content-Type-Options" "nosniff"
-    ; Server.setHeader writer "Last-Modified"
+    ; Server.setHeader writer Headers.Content_Type (contentType file)
+    ; Server.setHeader writer Headers.X_Content_Type_Options "nosniff"
+    ; Server.setHeader writer Headers.Last_Modified
         (httpDate (OS.FileSys.modTime file))
       handle _ => ()
     )
@@ -452,7 +435,7 @@ struct
      which closes the connection. *)
   fun configureLength writer file (size: Int64.int) =
     ( configureHeaders writer file
-    ; Server.setHeader writer "Content-Length" (Int64.toString size)
+    ; Server.setHeader writer Headers.Content_Length (Int64.toString size)
     )
 
   fun contentRange total first last =
@@ -463,9 +446,10 @@ struct
     {first: Int64.int, last: Int64.int} =
     ( configureHeaders writer file
     ; Server.setStatus writer 206 "Partial Content"
-    ; Server.setHeader writer "Accept-Ranges" "bytes"
-    ; Server.setHeader writer "Content-Range" (contentRange total first last)
-    ; Server.setHeader writer "Content-Length" (Int64.toString
+    ; Server.setHeader writer Headers.Accept_Ranges "bytes"
+    ; Server.setHeader writer Headers.Content_Range
+        (contentRange total first last)
+    ; Server.setHeader writer Headers.Content_Length (Int64.toString
         (last - first + 1))
     )
 
@@ -534,11 +518,8 @@ struct
         if i >= bound then
           NONE
         else
-          let
-            val (headerName, value) = Array.sub (#headers request, i)
-          in
-            if headerNameEquals name headerName then SOME value
-            else loop (i + 1)
+          let val (headerName, value) = Array.sub (#headers request, i)
+          in if headerName = name then SOME value else loop (i + 1)
           end
     in
       loop 0
@@ -610,15 +591,15 @@ struct
      ranges need it as well to build the multipart body. *)
   fun hasConditionalHeaders request =
     List.exists (fn name => Option.isSome (requestHeader request name))
-      [ "if-match"
-      , "if-none-match"
-      , "if-modified-since"
-      , "if-unmodified-since"
-      , "if-range"
+      [ Headers.If_Match
+      , Headers.If_None_Match
+      , Headers.If_Modified_Since
+      , Headers.If_Unmodified_Since
+      , Headers.If_Range
       ]
 
   fun servePlan (scratch: scratch) request size =
-    case requestHeader request "range" of
+    case requestHeader request Headers.Range of
       NONE => Full
     | SOME value =>
         if hasConditionalHeaders request then
@@ -666,7 +647,7 @@ struct
   (* Returns [NONE] when the request does not name a regular file below the
      root.  Unsafe and malformed targets get a response so they never fall
      through to an application handler.
-
+  
      Files are streamed in chunks with a Content-Length taken from the initial
      stat.  A single byte range, including a suffix range, is streamed with 206
      Partial Content.  Multiple ranges and range requests that also carry
@@ -694,7 +675,7 @@ struct
                SOME (fn writer =>
                  ( configureHeaders writer file
                  ; Server.setStatus writer 416 "Range Not Satisfiable"
-                 ; Server.setHeader writer "Content-Range"
+                 ; Server.setHeader writer Headers.Content_Range
                      ("bytes */" ^ Int64.toString size)
                  ; Server.writeResponse writer (Word8Vector.fromList [])
                  ))

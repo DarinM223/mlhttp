@@ -124,7 +124,7 @@ fun makeRequestFor version headers method target : Server.request =
   }
 
 fun makeRequest method target =
-  makeRequestFor Version.HTTP_1_1 [("host", "localhost")] method target
+  makeRequestFor Version.HTTP_1_1 [(Headers.Host, "localhost")] method target
 
 fun nextHandler _ writer =
   ( Server.setStatus writer 599 "Next"
@@ -133,7 +133,7 @@ fun nextHandler _ writer =
 
 fun runVersion middleware method version target =
   TestHttp.captureResponse method version (middleware nextHandler
-    (makeRequestFor version [("host", "localhost")] method target))
+    (makeRequestFor version [(Headers.Host, "localhost")] method target))
 
 fun runWithHeaders middleware method version target headers =
   TestHttp.captureResponse method version (middleware nextHandler
@@ -194,7 +194,7 @@ fun get target =
   run static Method.GET target
 fun getWith headers target =
   runWithHeaders static Method.GET Version.HTTP_1_1 target
-    (("host", "localhost") :: headers)
+    ((Headers.Host, "localhost") :: headers)
 
 (* -------------------------------------------------------------------------- *)
 (* Tests                                                                      *)
@@ -355,10 +355,10 @@ val () =
     (title "Static streams single, open-ended, and suffix ranges")
     (test (fn () =>
        let
-         val single = getWith [("range", "bytes=0-4")] "/hello.txt"
-         val openEnded = getWith [("range", "bytes=6-")] "/hello.txt"
-         val suffix = getWith [("range", "bytes=-5")] "/hello.txt"
-         val wholeSuffix = getWith [("range", "bytes=-999")] "/hello.txt"
+         val single = getWith [(Headers.Range, "bytes=0-4")] "/hello.txt"
+         val openEnded = getWith [(Headers.Range, "bytes=6-")] "/hello.txt"
+         val suffix = getWith [(Headers.Range, "bytes=-5")] "/hello.txt"
+         val wholeSuffix = getWith [(Headers.Range, "bytes=-999")] "/hello.txt"
        in
          expectStatus 206 single;
          expectHeader "Accept-Ranges" "bytes" single;
@@ -386,12 +386,13 @@ val () =
     (test (fn () =>
        let
          val newline = String.str #"\n"
-         val lastByte = getWith [("range", "bytes=-1")] "/large.bin"
-         val nearEnd = getWith [("range", "bytes=199990-")] "/large.bin"
-         val halfSuffix = getWith [("range", "bytes=-100000")] "/large.bin"
-         val smallLast = getWith [("range", "bytes=-1")] "/hello.txt"
-         val smallWhole = getWith [("range", "bytes=-12")] "/hello.txt"
-         val smallNearEnd = getWith [("range", "bytes=10-")] "/hello.txt"
+         val lastByte = getWith [(Headers.Range, "bytes=-1")] "/large.bin"
+         val nearEnd = getWith [(Headers.Range, "bytes=199990-")] "/large.bin"
+         val halfSuffix =
+           getWith [(Headers.Range, "bytes=-100000")] "/large.bin"
+         val smallLast = getWith [(Headers.Range, "bytes=-1")] "/hello.txt"
+         val smallWhole = getWith [(Headers.Range, "bytes=-12")] "/hello.txt"
+         val smallNearEnd = getWith [(Headers.Range, "bytes=10-")] "/hello.txt"
        in
          expectStatus 206 lastByte;
          expectBody "x" lastByte;
@@ -426,8 +427,8 @@ val () =
     (title "Static returns 416 for unsatisfiable ranges")
     (test (fn () =>
        let
-         val tooLarge = getWith [("range", "bytes=100-200")] "/hello.txt"
-         val empty = getWith [("range", "bytes=0-0")] "/empty.bin"
+         val tooLarge = getWith [(Headers.Range, "bytes=100-200")] "/hello.txt"
+         val empty = getWith [(Headers.Range, "bytes=0-0")] "/empty.bin"
        in
          expectStatus 416 tooLarge;
          expectBody "" tooLarge;
@@ -721,12 +722,14 @@ val () =
            (Server.addHeader writer name "yes"; next request writer)
          val applied =
            TestHttp.captureResponse Method.GET Version.HTTP_1_1
-             ((marking "X-Applied") nextHandler
+             ((marking (Headers.Custom "X-Applied")) nextHandler
                 (makeRequest Method.GET "/missing"))
          val chained =
            TestHttp.captureResponse Method.GET Version.HTTP_1_1
-             (Server.applyMiddlewares [marking "X-One", marking "X-Two"]
-                nextHandler (makeRequest Method.GET "/missing"))
+             (Server.applyMiddlewares
+                [ marking (Headers.Custom "X-One")
+                , marking (Headers.Custom "X-Two")
+                ] nextHandler (makeRequest Method.GET "/missing"))
        in
          expectNext applied;
          expectHeader "X-Applied" "yes" applied;

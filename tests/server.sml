@@ -275,7 +275,7 @@ val () =
              "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
            val () = Server.handleConnection state (fn _ =>
              fn writer =>
-               ( Server.setHeader writer "Content-Type" "text/plain"
+               ( Server.setHeader writer Headers.Content_Type "text/plain"
                ; Server.writeResponseBodyVec writer
                    (Word8VectorSlice.full (Byte.stringToBytes "hello"))
                ; Server.writeResponseHeaders writer
@@ -313,7 +313,7 @@ val () =
                  val () = count := !count + 1
                  val () =
                    if !count = 2 then
-                     Server.setHeader writer "Connection" "close"
+                     Server.setHeader writer Headers.Connection "close"
                    else
                      ()
                in
@@ -741,7 +741,7 @@ val () =
               ^ "If-None-Match: \"abc\"\r\nConnection: close\r\n\r\n")
            val () = Server.handleConnection state (fn _ =>
              fn writer =>
-               ( Server.setHeader writer "ETag" "\"abc\""
+               ( Server.setHeader writer Headers.ETag "\"abc\""
                ; Server.writeResponse writer (Byte.stringToBytes "hello")
                ))
            val response = recvUntil client (fn response =>
@@ -815,7 +815,7 @@ val () =
               ^ "Connection: close\r\n\r\n")
            val () = Server.handleConnection state (fn _ =>
              fn writer =>
-               ( Server.setHeader writer "ETag" "\"abc\""
+               ( Server.setHeader writer Headers.ETag "\"abc\""
                ; Server.writeResponse writer (Byte.stringToBytes "hello world")
                ))
            val response = recvUntil client (fn response =>
@@ -838,7 +838,7 @@ val () =
               ^ "Connection: close\r\n\r\n")
            val () = Server.handleConnection state (fn _ =>
              fn writer =>
-               ( Server.setHeader writer "ETag" "\"abc\""
+               ( Server.setHeader writer Headers.ETag "\"abc\""
                ; Server.writeResponse writer (Byte.stringToBytes "hello world")
                ))
            val response = recvUntil client (fn response =>
@@ -889,7 +889,7 @@ val () =
               ^ "If-Match: \"other\"\r\nConnection: close\r\n\r\n")
            val () = Server.handleConnection state (fn _ =>
              fn writer =>
-               ( Server.setHeader writer "ETag" "\"abc\""
+               ( Server.setHeader writer Headers.ETag "\"abc\""
                ; Server.writeResponse writer (Byte.stringToBytes "hello")
                ))
            val response = recvUntil client (fn response =>
@@ -916,8 +916,8 @@ val () =
            val () = Server.handleConnection state (fn request =>
              fn writer =>
                if #target request = "/one" then
-                 ( Server.setHeader writer "ETag" "\"abc\""
-                 ; Server.setHeader writer "Transfer-Encoding" "chunked"
+                 ( Server.setHeader writer Headers.ETag "\"abc\""
+                 ; Server.setHeader writer Headers.Transfer_Encoding "chunked"
                  ; Server.writeResponseHeaders writer
                  ; Server.writeResponseBodyVec writer
                      (Word8VectorSlice.full (Byte.stringToBytes "hidden"))
@@ -964,8 +964,8 @@ val () =
               ^ "If-None-Match: \"abc\"\r\nConnection: close\r\n\r\n")
            val () = Server.handleConnection state (fn _ =>
              fn writer =>
-               ( Server.setHeader writer "ETag" "\"abc\""
-               ; Server.setHeader writer "Transfer-Encoding" "chunked"
+               ( Server.setHeader writer Headers.ETag "\"abc\""
+               ; Server.setHeader writer Headers.Transfer_Encoding "chunked"
                ; Server.writeResponseHeaders writer
                ; Server.writeResponseBodyVec writer
                    (Word8VectorSlice.full (Byte.stringToBytes "hidden"))
@@ -1079,10 +1079,10 @@ val () =
     (test (fn () =>
        let
          val raw = TestHttp.capture Method.GET Version.HTTP_1_1 (fn writer =>
-           ( Server.addHeader writer "Set-Cookie" "a=1"
-           ; Server.addHeader writer "Set-Cookie" "b=2"
-           ; Server.setHeader writer "X-Test" "old"
-           ; Server.setHeader writer "X-Test" "new"
+           ( Server.addHeader writer Headers.Set_Cookie "a=1"
+           ; Server.addHeader writer Headers.Set_Cookie "b=2"
+           ; Server.setHeader writer (Headers.Custom "X-Test") "old"
+           ; Server.setHeader writer (Headers.Custom "X-Test") "new"
            ; Server.writeResponse writer (Byte.stringToBytes "ok")
            ))
        in
@@ -1097,9 +1097,9 @@ val () =
     (test (fn () =>
        let
          val raw = TestHttp.capture Method.GET Version.HTTP_1_1 (fn writer =>
-           ( Server.addHeader writer "Set-Cookie" "a=1"
-           ; Server.addHeader writer "Set-Cookie" "b=2"
-           ; Server.setHeader writer "Set-Cookie" "c=3"
+           ( Server.addHeader writer Headers.Set_Cookie "a=1"
+           ; Server.addHeader writer Headers.Set_Cookie "b=2"
+           ; Server.setHeader writer Headers.Set_Cookie "c=3"
            ; Server.writeResponse writer (Byte.stringToBytes "ok")
            ))
        in
@@ -1142,8 +1142,9 @@ val () =
            val () = Server.handleConnection state (fn request =>
              fn writer =>
                if #target request = "/fail" then
-                 ( Server.setHeader writer "Content-Length" "1000"
-                 ; Server.setHeader writer "X-Stale" "should-not-appear"
+                 ( Server.setHeader writer Headers.Content_Length "1000"
+                 ; Server.setHeader writer (Headers.Custom "X-Stale")
+                     "should-not-appear"
                  ; raise Fail "handler failed"
                  )
                else
@@ -1244,7 +1245,7 @@ val () =
          val _ = TestHttp.capture Method.GET Version.HTTP_1_1 (fn writer =>
            ( beforeSent := Server.responseSent writer
            ; Server.setStatus writer 201 "Created"
-           ; Server.setHeader writer "Content-Type" "text/plain"
+           ; Server.setHeader writer Headers.Content_Type "text/plain"
            ; afterStatus := Server.responseSent writer
            ; Server.writeResponseHeaders writer
            ; afterHeaders := Server.responseSent writer
@@ -1349,7 +1350,7 @@ val () =
     (test (fn () =>
        let
          val raw = TestHttp.capture Method.GET Version.HTTP_1_0 (fn writer =>
-           ( Server.setHeader writer "Content-Length" "6"
+           ( Server.setHeader writer Headers.Content_Length "6"
            ; Server.writeResponseHeaders writer
            ; Server.writeResponseBodyVec writer
                (Word8VectorSlice.full (Byte.stringToBytes "one"))
@@ -1381,7 +1382,7 @@ val () =
              (fn slice => chunks := Word8VectorSlice.vector slice :: !chunks)
              (fn slice => chunks := Word8ArraySlice.vector slice :: !chunks)
              Method.GET Version.HTTP_1_1
-         val () = Server.setHeader writer "Content-Length" "5"
+         val () = Server.setHeader writer Headers.Content_Length "5"
          val () = Server.writeResponseBodyVec writer
            (Word8VectorSlice.full (Byte.stringToBytes "abc"))
          val close = Server.finishResponse writer
@@ -1404,7 +1405,7 @@ val () =
              (fn slice => chunks := Word8VectorSlice.vector slice :: !chunks)
              (fn slice => chunks := Word8ArraySlice.vector slice :: !chunks)
              Method.GET Version.HTTP_1_1
-         val () = Server.setHeader writer "Content-Length" "3"
+         val () = Server.setHeader writer Headers.Content_Length "3"
          val () = Server.writeResponseBodyVec writer
            (Word8VectorSlice.full (Byte.stringToBytes "hello"))
          val close = Server.finishResponse writer

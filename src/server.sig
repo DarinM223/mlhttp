@@ -13,7 +13,7 @@ sig
     { method: Method.t
     , target: string
     , version: Version.t
-    , headers: (string * string) array
+    , headers: (Headers.t * string) array
     , body: Word8Vector.vector
     }
 
@@ -73,11 +73,12 @@ sig
 
   val setStatus: response_writer -> int -> string -> unit
   (* Adds the header if it is not present yet, otherwise replaces its value
-     and drops any later duplicates. *)
-  val setHeader: response_writer -> string -> string -> unit
+     and drops any later duplicates.  Use [Headers.Custom] for non-standard
+     field names. *)
+  val setHeader: response_writer -> Headers.t -> string -> unit
   (* Always appends, so repeated headers such as Set-Cookie can be emitted. *)
-  val addHeader: response_writer -> string -> string -> unit
-  val removeHeader: response_writer -> string -> unit
+  val addHeader: response_writer -> Headers.t -> string -> unit
+  val removeHeader: response_writer -> Headers.t -> unit
 
   (* Middleware helpers. *)
   val applyMiddlewares: middleware list -> middleware

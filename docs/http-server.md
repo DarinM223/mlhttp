@@ -29,7 +29,7 @@ fun handler (request: Server.request) (writer: Server.response_writer) =
   let
     val body = Byte.stringToBytes ("Hello from " ^ #target request ^ "\n")
   in
-    Server.setHeader writer "Content-Type" "text/plain; charset=utf-8";
+    Server.setHeader writer Headers.Content_Type "text/plain; charset=utf-8";
     Server.writeResponse writer body
   end
 
@@ -209,7 +209,7 @@ type request =
   { method: Method.t
   , target: string
   , version: Version.t
-  , headers: (string * string) array
+  , headers: (Headers.t * string) array
   , body: Word8Vector.vector
   }
 ```
@@ -218,8 +218,11 @@ type request =
   `Method.HEAD`.
 - `target` is the request target as a string, for example `"/index.html"`.
 - `version` is `Version.HTTP_1_0` or `Version.HTTP_1_1`.
-- `headers` contains the request headers. Names are lower-case and use `-`
-  rather than `_`, for example `("content-type", "application/json")`.
+- `headers` contains the request headers. The name is a `Headers.t` such as
+  `Headers.Content_Type` or `Headers.Host`, which makes matching independent of
+  the spelling on the wire. Unknown field names are represented as
+  `Headers.Custom "<lower-case-name>"`; their value is the corresponding
+  string.
 - `body` contains the already-decoded request body. It is empty when the
   request has no body. Both `Content-Length` and `Transfer-Encoding: chunked`
   are handled automatically.
@@ -251,21 +254,22 @@ sent:
 
 ```sml
 val setStatus : response_writer -> int -> string -> unit
-val setHeader : response_writer -> string -> string -> unit
-val addHeader : response_writer -> string -> string -> unit
-val removeHeader : response_writer -> string -> unit
+val setHeader : response_writer -> Headers.t -> string -> unit
+val addHeader : response_writer -> Headers.t -> string -> unit
+val removeHeader : response_writer -> Headers.t -> unit
 ```
 
 `setHeader` adds the header if it is not present yet and otherwise replaces its
 value, dropping any later duplicates. `addHeader` always appends, so it can emit
 repeated headers such as multiple `Set-Cookie` fields. `removeHeader` removes
-every value for the header:
+every value for the header. Use `Headers.Custom "X-Whatever"` for a
+non-standard field name:
 
 ```sml
 Server.setStatus writer 418 "I'm a Teapot"
-Server.setHeader writer "Content-Type" "text/html"
-Server.addHeader writer "X-Whatever" "value"
-Server.removeHeader writer "Content-Length"
+Server.setHeader writer Headers.Content_Type "text/html"
+Server.addHeader writer (Headers.Custom "X-Whatever") "value"
+Server.removeHeader writer Headers.Content_Length
 ```
 
 For an in-memory body, pass the complete vector to `writeResponse`:
@@ -327,7 +331,7 @@ the application:
 To force a connection to close after a response, set the header before writing:
 
 ```sml
-Server.setHeader writer "Connection" "close"
+Server.setHeader writer Headers.Connection "close"
 ```
 
 ## Streaming responses
@@ -347,7 +351,8 @@ Set the status and headers on the writer, then write the body in chunks:
 fun handler (request: Server.request) (writer: Server.response_writer) =
   let
     val () = Server.setStatus writer 200 "OK"
-    val () = Server.setHeader writer "Content-Type" "text/plain; charset=utf-8"
+    val () = Server.setHeader writer Headers.Content_Type
+      "text/plain; charset=utf-8"
     val () = Server.writeResponseHeaders writer
     val () =
       List.app

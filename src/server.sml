@@ -1,8 +1,8 @@
 structure HeaderArray =
-  MonoArrayFn(type elem = {header: Headers.t, value: Span.t})
+  MonoArrayFn(type elem = {header: Headers.t, name: Span.t, value: Span.t})
 structure HeaderDynarray = DynamicArrayFn(HeaderArray)
 
-structure ResponseHeaderArray = MonoArrayFn(type elem = string * string)
+structure ResponseHeaderArray = MonoArrayFn(type elem = Headers.t * string)
 structure ResponseHeaderDynArray = DynamicArrayFn(ResponseHeaderArray)
 
 signature TRANSPORT =
@@ -96,26 +96,23 @@ end
 
 structure HeaderUtils =
 struct
-  fun nameEquals name (headerName, _) =
-    let
-      val size = String.size name
-    in
-      size = String.size headerName
-      andalso
-      let
-        fun loop i =
-          if
+  (* Header names are case-insensitive.  Built-in names are already
+     canonicalized by [Headers.fromSpan], while custom names keep the spelling
+     the caller supplied, so only those need a case-insensitive comparison. *)
+  fun sameName (Headers.Custom a) (Headers.Custom b) =
+        let
+          val size = String.size a
+          fun loop i =
             i >= size
-          then true
-          else if
-            Char.toLower (String.sub (name, i))
-            = Char.toLower (String.sub (headerName, i))
-          then loop (i + 1)
-          else false
-      in
-        loop 0
-      end
-    end
+            orelse
+            (Char.toLower (String.sub (a, i)) = Char.toLower (String.sub (b, i))
+             andalso loop (i + 1))
+        in
+          size = String.size b andalso loop 0
+        end
+    | sameName a b = a = b
+
+  fun nameEquals name (headerName, _) = sameName name headerName
 
   fun have name headers =
     let
@@ -294,39 +291,41 @@ struct
           else
             ( if
                 !(#status writer) = 200
-                andalso not (hasHeader writer "Accept-Ranges")
-              then addHeader writer "Accept-Ranges" "bytes"
+                andalso not (hasHeader writer Headers.Accept_Ranges)
+              then addHeader writer Headers.Accept_Ranges "bytes"
               else ()
             ; if #preconditions writer () then
                 ()
               else
                 ( #suppressBody writer := true
-                ; removeHeader writer "Transfer-Encoding"
+                ; removeHeader writer Headers.Transfer_Encoding
                 ; if Utils.statusHasBody (!(#status writer)) then
-                    setHeader writer "Content-Length" "0"
+                    setHeader writer Headers.Content_Length "0"
                   else
-                    removeHeader writer "Content-Length"
+                    removeHeader writer Headers.Content_Length
                 )
             )
         val () =
           if method = Method.HEAD then #suppressBody writer := true else ()
         val () =
-          if hasHeader writer "Date" then ()
-          else addHeader writer "Date" (Utils.httpDate ())
+          if hasHeader writer Headers.Date then ()
+          else addHeader writer Headers.Date (Utils.httpDate ())
         val () =
           if
             Utils.statusHasBody (!(#status writer))
             andalso not (!(#suppressBody writer))
-            andalso not (hasHeader writer "Content-Length")
-            andalso not (hasHeader writer "Transfer-Encoding")
+            andalso not (hasHeader writer Headers.Content_Length)
+            andalso not (hasHeader writer Headers.Transfer_Encoding)
           then
             case version of
               Version.HTTP_1_1 =>
-                ( addHeader writer "Transfer-Encoding" "chunked"
+                ( addHeader writer Headers.Transfer_Encoding "chunked"
                 ; #chunked writer := true
                 )
             | Version.HTTP_1_0 =>
-                (#close writer := true; setHeader writer "Connection" "close")
+                ( #close writer := true
+                ; setHeader writer Headers.Connection "close"
+                )
           else
             ()
         (* A handler may have selected chunked framing explicitly, for example
@@ -335,30 +334,31 @@ struct
           if
             Utils.statusHasBody (!(#status writer))
             andalso not (!(#suppressBody writer))
-            andalso hasToken writer "Transfer-Encoding" "chunked"
+            andalso hasToken writer Headers.Transfer_Encoding "chunked"
           then #chunked writer := true
           else ()
         val shouldClose =
-          !(#close writer) orelse hasToken writer "Connection" "close"
+          !(#close writer) orelse hasToken writer Headers.Connection "close"
           orelse
           (case version of
              Version.HTTP_1_0 =>
                not
                  (#requestKeepAlive writer
-                  orelse hasToken writer "Connection" "keep-alive")
+                  orelse hasToken writer Headers.Connection "keep-alive")
            | Version.HTTP_1_1 => #requestClose writer)
         val () =
           if shouldClose then
-            (#close writer := true; setHeader writer "Connection" "close")
+            (#close writer := true; setHeader writer Headers.Connection "close")
           else
             case version of
-              Version.HTTP_1_0 => setHeader writer "Connection" "keep-alive"
+              Version.HTTP_1_0 =>
+                setHeader writer Headers.Connection "keep-alive"
             | Version.HTTP_1_1 => ()
         val headers = #headers writer
         val () =
           #declaredLength writer
           :=
-          (case HeaderUtils.find "Content-Length" headers of
+          (case HeaderUtils.find Headers.Content_Length headers of
              NONE => NONE
            | SOME value => Int.fromString value)
         val bound = ResponseHeaderDynArray.bound headers
@@ -370,7 +370,7 @@ struct
               val (name, value) = ResponseHeaderDynArray.sub (headers, i)
             in
               sendVec (Word8VectorSlice.full (Byte.stringToBytes
-                (name ^ ": " ^ value ^ "\r\n")));
+                (Headers.show name ^ ": " ^ value ^ "\r\n")));
               sendHeader (i + 1)
             end
       in
@@ -466,7 +466,7 @@ struct
     { method: Method.t
     , target: string
     , version: Version.t
-    , headers: (string * string) array
+    , headers: (Headers.t * string) array
     , body: Word8Vector.vector
     }
 
@@ -484,7 +484,12 @@ struct
     , readBuffer = Unsafe.Word8Array.create bufferSize
     , writeBuffer = Unsafe.Word8Array.create bufferSize
     , headers = HeaderDynarray.array
-        (32, {header = Headers.Other, value = {len = 0, offset = 0}})
+        ( 32
+        , { header = Headers.Other
+          , name = {len = 0, offset = 0}
+          , value = {len = 0, offset = 0}
+          }
+        )
     , parsePos = ref 0
     , readLength = ref 0
     , body = Unsafe.Word8Array.create chunkSize
@@ -624,29 +629,43 @@ struct
           if !readLength = prevLength then Close else readAllHeaders state
         end
 
-  fun headerCount ({headers, ...}: 'a t) (name: Headers.t) =
+  fun headerNameMatches readBuffer name {header, name = nameSpan, value = _} =
+    header = name
+    orelse
+    (case (header, name) of
+       (Headers.Other, Headers.Custom expected) =>
+         Span.equalStringIgnoreCase readBuffer nameSpan expected
+     | _ => false)
+
+  fun headerCount ({readBuffer, headers, ...}: 'a t) (name: Headers.t) =
     let
       val bound = HeaderDynarray.bound headers
       fun loop i acc =
         if i > bound then
           acc
         else
-          let val {header, value = _} = HeaderDynarray.sub (headers, i)
-          in loop (i + 1) (if header = name then acc + 1 else acc)
+          let
+            val entry = HeaderDynarray.sub (headers, i)
+          in
+            loop (i + 1)
+              (if headerNameMatches readBuffer name entry then acc + 1 else acc)
           end
     in
       loop 0 0
     end
 
-  fun getHeader (state as {headers, ...}: 'a t) (name: Headers.t) =
+  fun getHeader (state as {readBuffer, headers, ...}: 'a t) (name: Headers.t) =
     let
       val bound = HeaderDynarray.bound headers
       fun loop i =
         if i > bound then
           NONE
         else
-          let val {header, value} = HeaderDynarray.sub (headers, i)
-          in if header = name then SOME value else loop (i + 1)
+          let
+            val entry as {value, ...} = HeaderDynarray.sub (headers, i)
+          in
+            if headerNameMatches readBuffer name entry then SOME value
+            else loop (i + 1)
           end
     in
       loop 0
@@ -655,16 +674,25 @@ struct
   fun getHeaderString (state as {readBuffer, ...}: 'a t) name =
     Option.map (Span.toString readBuffer) (getHeader state name)
 
-  fun wireHeaderName header =
-    String.map (fn #"_" => #"-" | ch => Char.toLower ch) (Headers.show header)
+  (* Names that [Headers.fromSpan] does not recognize are kept as [Other] in
+     the parse buffer.  Materializing the request is the point where such a
+     name is copied out of the buffer, so it can become a [Headers.Custom]. *)
+  fun materializeHeaderName readBuffer {header, name, value = _} =
+    case header of
+      Headers.Other => Headers.Custom (Span.toString readBuffer name)
+    | _ => header
 
   fun materializeHeaders ({readBuffer, headers, ...}: 'a t) =
     let
       val bound = HeaderDynarray.bound headers
     in
       Array.tabulate (bound + 1, fn i =>
-        let val {header, value} = HeaderDynarray.sub (headers, i)
-        in (wireHeaderName header, Span.toString readBuffer value)
+        let
+          val entry as {value, ...} = HeaderDynarray.sub (headers, i)
+        in
+          ( materializeHeaderName readBuffer entry
+          , Span.toString readBuffer value
+          )
         end)
     end
 
@@ -676,10 +704,10 @@ struct
           false
         else
           let
-            val {header, value} = HeaderDynarray.sub (headers, i)
+            val entry as {value, ...} = HeaderDynarray.sub (headers, i)
           in
             if
-              header = name
+              headerNameMatches readBuffer name entry
               andalso
               List.exists (fn part => Utils.normalize part = token)
                 (String.fields (fn ch => ch = #",")
@@ -691,15 +719,19 @@ struct
       loop 0
     end
 
-  fun getHeaders (state as {headers, ...}: 'a t) (name: Headers.t) =
+  fun getHeaders (state as {readBuffer, headers, ...}: 'a t) (name: Headers.t) =
     let
       val bound = HeaderDynarray.bound headers
       fun loop i acc =
         if i < 0 then
           acc
         else
-          let val {header, value} = HeaderDynarray.sub (headers, i)
-          in loop (i - 1) (if header = name then value :: acc else acc)
+          let
+            val entry as {value, ...} = HeaderDynarray.sub (headers, i)
+          in
+            loop (i - 1)
+              (if headerNameMatches readBuffer name entry then value :: acc
+               else acc)
           end
     in
       loop bound []
@@ -1379,7 +1411,7 @@ struct
         handle Parser.Error _ => NONE
 
   fun headerEntityTag headers =
-    case HeaderUtils.find "ETag" headers of
+    case HeaderUtils.find Headers.ETag headers of
       NONE => NONE
     | SOME value =>
         (SOME
@@ -1396,13 +1428,13 @@ struct
     else
       let
         val etag = headerEntityTag headers
-        val lastModified = headerDate headers "Last-Modified"
+        val lastModified = headerDate headers Headers.Last_Modified
         val hasValidators = Option.isSome etag orelse Option.isSome lastModified
         fun fail () =
           ( status := 412
           ; reason := "Precondition Failed"
-          ; HeaderUtils.remove "Content-Length" headers
-          ; HeaderUtils.remove "Content-Range" headers
+          ; HeaderUtils.remove Headers.Content_Length headers
+          ; HeaderUtils.remove Headers.Content_Range headers
           ; false
           )
       in
@@ -1418,9 +1450,9 @@ struct
               if method = Method.GET orelse method = Method.HEAD then
                 ( status := 304
                 ; reason := "Not Modified"
-                ; HeaderUtils.remove "Content-Length" headers
-                ; HeaderUtils.remove "Content-Type" headers
-                ; HeaderUtils.remove "Content-Range" headers
+                ; HeaderUtils.remove Headers.Content_Length headers
+                ; HeaderUtils.remove Headers.Content_Type headers
+                ; HeaderUtils.remove Headers.Content_Range headers
                 ; false
                 )
               else
@@ -1437,7 +1469,7 @@ struct
          | SOME current =>
              not weak andalso not (#weak current) andalso #tag current = tag)
     | SOME (Parser.IfRangeDate date) =>
-        (case headerDate headers "Last-Modified" of
+        (case headerDate headers Headers.Last_Modified of
            NONE => false
          | SOME modified => not (dateAfter modified date))
 
@@ -1463,9 +1495,9 @@ struct
               | UnsatisfiableRangeArray =>
                   ( status := 416
                   ; reason := "Range Not Satisfiable"
-                  ; HeaderUtils.set "Content-Range"
+                  ; HeaderUtils.set Headers.Content_Range
                       ("bytes */" ^ Int.toString total) headers
-                  ; HeaderUtils.remove "Content-Length" headers
+                  ; HeaderUtils.remove Headers.Content_Length headers
                   ; emptyBody
                   )
               | RangeArray (resolved, 1) =>
@@ -1475,10 +1507,10 @@ struct
                     val () = status := 206
                     val () = reason := "Partial Content"
                     val () =
-                      HeaderUtils.set "Content-Range"
+                      HeaderUtils.set Headers.Content_Range
                         (contentRangeValue total range) headers
                     val () =
-                      HeaderUtils.set "Content-Length"
+                      HeaderUtils.set Headers.Content_Length
                         (Int.toString (Word8Vector.length part)) headers
                   in
                     part
@@ -1487,7 +1519,7 @@ struct
                   let
                     val boundary = "mlhttp-byteranges-boundary"
                     val contentType =
-                      case HeaderUtils.find "Content-Type" headers of
+                      case HeaderUtils.find Headers.Content_Type headers of
                         SOME value => value
                       | NONE => "application/octet-stream"
                     val ending = "--" ^ boundary ^ "--\r\n"
@@ -1495,9 +1527,10 @@ struct
                       let
                         val range = Array.sub (resolved, i)
                       in
-                        "--" ^ boundary ^ "\r\nContent-Type: " ^ contentType
-                        ^ "\r\nContent-Range: " ^ contentRangeValue total range
-                        ^ "\r\n\r\n"
+                        "--" ^ boundary ^ "\r\n"
+                        ^ Headers.show Headers.Content_Type ^ ": " ^ contentType
+                        ^ "\r\n" ^ Headers.show Headers.Content_Range ^ ": "
+                        ^ contentRangeValue total range ^ "\r\n\r\n"
                       end
                     val partHeaders = Array.tabulate (resolvedCount, makeHeader)
                     fun addLengths i acc =
@@ -1547,11 +1580,11 @@ struct
                     val () = status := 206
                     val () = reason := "Partial Content"
                     val () =
-                      HeaderUtils.set "Content-Type"
+                      HeaderUtils.set Headers.Content_Type
                         ("multipart/byteranges; boundary=" ^ boundary) headers
-                    val () = HeaderUtils.remove "Content-Range" headers
+                    val () = HeaderUtils.remove Headers.Content_Range headers
                     val () =
-                      HeaderUtils.set "Content-Length"
+                      HeaderUtils.set Headers.Content_Length
                         (Int.toString (Word8Vector.length multipart)) headers
                   in
                     multipart
@@ -1582,7 +1615,7 @@ struct
     , ranges = fn body => body
     , status = ref 200
     , reason = ref "OK"
-    , headers = ResponseHeaderDynArray.array (8, ("", ""))
+    , headers = ResponseHeaderDynArray.array (8, (Headers.Other, ""))
     , headersSent = ref false
     , suppressBody = ref false
     , chunked = ref false
@@ -1635,10 +1668,11 @@ struct
           else
             ( if
                 Utils.statusHasBody (!(#status writer))
-                andalso not (ResponseWriter.hasHeader writer "Content-Length")
                 andalso
-                not (ResponseWriter.hasHeader writer "Transfer-Encoding")
-              then ResponseWriter.setHeader writer "Content-Length" "0"
+                not (ResponseWriter.hasHeader writer Headers.Content_Length)
+                andalso
+                not (ResponseWriter.hasHeader writer Headers.Transfer_Encoding)
+              then ResponseWriter.setHeader writer Headers.Content_Length "0"
               else ()
             ; ResponseWriter.writeResponseHeaders writer
             )
@@ -1672,7 +1706,7 @@ struct
       val method = #method request
       val status = ref 200
       val reason = ref "OK"
-      val headers = ResponseHeaderDynArray.array (8, ("", ""))
+      val headers = ResponseHeaderDynArray.array (8, (Headers.Other, ""))
     in
       { sendVec = SendVec.sendAll socket
       , sendArr = SendArr.sendAll socket
@@ -1719,8 +1753,8 @@ struct
         val () =
           if
             !status = 200
-            andalso not (ResponseWriter.hasHeader writer "Accept-Ranges")
-          then ResponseWriter.addHeader writer "Accept-Ranges" "bytes"
+            andalso not (ResponseWriter.hasHeader writer Headers.Accept_Ranges)
+          then ResponseWriter.addHeader writer Headers.Accept_Ranges "bytes"
           else ()
         val success = preconditions ()
         val body =
@@ -1731,10 +1765,11 @@ struct
         val () =
           if
             Utils.statusHasBody (!status)
-            andalso not (ResponseWriter.hasHeader writer "Content-Length")
-            andalso not (ResponseWriter.hasHeader writer "Transfer-Encoding")
+            andalso not (ResponseWriter.hasHeader writer Headers.Content_Length)
+            andalso
+            not (ResponseWriter.hasHeader writer Headers.Transfer_Encoding)
           then
-            ResponseWriter.setHeader writer "Content-Length"
+            ResponseWriter.setHeader writer Headers.Content_Length
               (Int.toString length)
           else
             ()
@@ -1948,7 +1983,8 @@ struct
       fun missing matched =
         if matched then
           ( ResponseWriter.setStatus writer 405 "Method Not Allowed"
-          ; ResponseWriter.setHeader writer "Allow" (allowedValue router target)
+          ; ResponseWriter.setHeader writer Headers.Allow
+              (allowedValue router target)
           ; writeResponse writer methodNotAllowedBody
           )
         else

@@ -38,18 +38,15 @@ val () = TextIO.output (out, "(* Deprecated fields *)\n| ")
 val () = writeDatatypes (List.filter (fn (_, ty) => ty = "deprecated") headers)
 val () = TextIO.output (out, "(* Obsoleted fields *)\n| ")
 val () = writeDatatypes (List.filter (fn (_, ty) => ty = "obsoleted") headers)
-val () = TextIO.output (out, "| Other\n")
+val () = TextIO.output (out, "| Other\n| Custom of string\n")
 fun writeShow headers =
   let
     fun go (h, _) =
-      TextIO.output
-        ( out
-        , headerToDatatype h ^ " => \"" ^ String.map Char.toLower h ^ "\"\n | "
-        )
+      TextIO.output (out, headerToDatatype h ^ " => \"" ^ h ^ "\"\n | ")
   in
     TextIO.output (out, "val show = fn\n");
     List.app go headers;
-    TextIO.output (out, "Other => \"other\"")
+    TextIO.output (out, "Other => \"other\"\n | Custom s => s")
   end
 fun writeMinSizes headers =
   let

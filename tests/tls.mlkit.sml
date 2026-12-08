@@ -190,23 +190,22 @@ fun readUntilSuffix (ssl, suffix) =
               text
             else
               loop
-                (Byte.bytesToString
-                   (Word8ArraySlice.vector (Word8ArraySlice.slice
-                      (buffer, 0, SOME count))) :: chunks)
+                (Byte.bytesToString (Word8ArraySlice.vector
+                   (Word8ArraySlice.slice (buffer, 0, SOME count))) :: chunks)
           end
       end
   in
     loop []
   end
 
-structure TLS = TlsFn (OpenSSL)
+structure TLS = TlsFn(OpenSSL)
 open TLS
 
 (* This is the exact instantiation documented in docs/tls.md.  TlsServer
    already contains the same functor application; naming it again also checks
    that TransportServerFn and TlsTransport are exported with compatible
    signatures. *)
-structure TransportServer = TransportServerFn (TlsTransport)
+structure TransportServer = TransportServerFn(TlsTransport)
 
 val serverContext = OpenSSL.newContext
   { method = OpenSSL.Server
@@ -226,7 +225,8 @@ val clientContext = OpenSSL.newContext
 
 fun connectClient address =
   let
-    val socket: Socket.active Socket.stream INetSock.sock = INetSock.TCP.socket ()
+    val socket: Socket.active Socket.stream INetSock.sock =
+      INetSock.TCP.socket ()
     val () = Socket.connect (socket, address)
     val ssl = Tls.connect (clientContext, socket)
   in
@@ -246,18 +246,15 @@ val () =
          val (socket, _) = Socket.accept listener
          val ssl = Tls.accept (serverContext, socket)
          val request = Word8Array.array (Word8Vector.length greeting + 2, 0w0)
-         val () = readExactWith TlsTransport.recvArr
-           (ssl, request, 1, Word8Vector.length greeting)
+         val () =
+           readExactWith TlsTransport.recvArr
+             (ssl, request, 1, Word8Vector.length greeting)
          val () =
            if
              bytesEqual
-               ( vectorSlice (request, 1, Word8Vector.length greeting)
-               , greeting
-               )
-           then
-             ()
-           else
-             raise Fail "TlsTransport.recvArr returned the wrong greeting"
+               (vectorSlice (request, 1, Word8Vector.length greeting), greeting)
+           then ()
+           else raise Fail "TlsTransport.recvArr returned the wrong greeting"
          val output = Word8Array.array (Word8Vector.length reply + 3, 0w0)
          val () =
            Word8ArraySlice.copyVec
@@ -265,10 +262,8 @@ val () =
          val sent = TlsTransport.sendArr (ssl, Word8ArraySlice.slice
            (output, 2, SOME (Word8Vector.length reply)))
          val () =
-           if sent = Word8Vector.length reply then
-             ()
-           else
-             raise Fail "TlsTransport.sendArr did not send the whole reply"
+           if sent = Word8Vector.length reply then ()
+           else raise Fail "TlsTransport.sendArr did not send the whole reply"
        in
          TlsTransport.close ssl;
          OpenSSL.free ssl;
@@ -282,14 +277,13 @@ val () =
            intCheck "TlsTransport.sendVec sends the whole vector" sent
              (Word8Vector.length greeting)
          val response = Word8Array.array (Word8Vector.length reply + 8, 0w99)
-         val () = readExactWith TlsTransport.recvArr
-           (ssl, response, 4, Word8Vector.length reply)
+         val () =
+           readExactWith TlsTransport.recvArr
+             (ssl, response, 4, Word8Vector.length reply)
          val () =
            check "TlsTransport.recvArr copies into a slice with a non-zero base"
              (bytesEqual
-                ( vectorSlice (response, 4, Word8Vector.length reply)
-                , reply
-                ))
+                (vectorSlice (response, 4, Word8Vector.length reply), reply))
          val () =
            check "TlsTransport.recvArr leaves bytes before the slice untouched"
              (bytesEqual
@@ -325,7 +319,8 @@ val () =
          val state = TransportServer.init ssl
          fun handler (_: TransportServer.request)
            (writer: TransportServer.response_writer) =
-           ( TransportServer.setHeader writer "X-Transport" "TransportServerFn"
+           ( TransportServer.setHeader writer (Headers.Custom "X-Transport")
+               "TransportServerFn"
            ; TransportServer.writeResponse writer explicitBody
            )
          val () = TransportServer.handleConnection state handler
@@ -336,8 +331,7 @@ val () =
        let
          val (ssl, socket) = connectClient address
          val () = sendAll (ssl, explicitRequest)
-         val response = readUntilSuffix
-           (ssl, Byte.bytesToString explicitBody)
+         val response = readUntilSuffix (ssl, Byte.bytesToString explicitBody)
        in
          check "TransportServerFn(TlsTransport) returns HTTP 200"
            (String.isPrefix "HTTP/1.1 200 OK\r\n" response);
@@ -358,9 +352,10 @@ val documentedBody = "secure hello from /hello\n"
 fun documentedHandler (request: TlsServer.request)
   (writer: TlsServer.response_writer) =
   let
-    val body = Byte.stringToBytes ("secure hello from " ^ #target request ^ "\n")
+    val body = Byte.stringToBytes
+      ("secure hello from " ^ #target request ^ "\n")
   in
-    TlsServer.setHeader writer "Content-Type" "text/plain; charset=utf-8";
+    TlsServer.setHeader writer Headers.Content_Type "text/plain; charset=utf-8";
     TlsServer.writeResponse writer body
   end
 
@@ -384,8 +379,8 @@ val () =
          check "documented TLS server returns HTTP 200"
            (String.isPrefix "HTTP/1.1 200 OK\r\n" response);
          check "documented TLS server sends the content type"
-           (String.isSubstring
-              "Content-Type: text/plain; charset=utf-8\r\n" response);
+           (String.isSubstring "Content-Type: text/plain; charset=utf-8\r\n"
+              response);
          check "documented TLS server passes the request target to the handler"
            (String.isSuffix documentedBody response);
          Tls.close (ssl, socket)
@@ -413,8 +408,7 @@ val () =
        let
          val (ssl, socket) = connectClient address
          val () = sendAll (ssl, shorthandRequest)
-         val response = readUntilSuffix
-           (ssl, Byte.bytesToString shorthandBody)
+         val response = readUntilSuffix (ssl, Byte.bytesToString shorthandBody)
        in
          check "TlsServer.initTls returns an HTTP 200 response"
            (String.isPrefix "HTTP/1.1 200 OK\r\n" response);

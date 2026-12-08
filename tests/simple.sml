@@ -63,13 +63,13 @@ val () =
          val buffer = Word8Array.array (String.size test, 0w0)
          val () = Byte.packString (buffer, 0, Substring.full test)
          val pos = 0
-         val ({header, value}, pos) = Parser.header buffer pos
+         val ({header, value, ...}, pos) = Parser.header buffer pos
          val () =
            thatEq string
              {expect = Headers.show Headers.Host, actual = Headers.show header}
          val () = thatEq string
            {expect = "api.example.com", actual = Span.toString buffer value}
-         val ({header, value}, pos) = Parser.header buffer pos
+         val ({header, value, ...}, pos) = Parser.header buffer pos
          val () =
            thatEq string
              { expect = Headers.show Headers.User_Agent
@@ -79,7 +79,7 @@ val () =
            { expect = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
            , actual = Span.toString buffer value
            }
-         val ({header, value}, pos) = Parser.header buffer pos
+         val ({header, value, ...}, pos) = Parser.header buffer pos
          val () =
            thatEq string
              { expect = Headers.show Headers.Accept
@@ -90,7 +90,7 @@ val () =
                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
            , actual = Span.toString buffer value
            }
-         val ({header, value}, pos) = Parser.header buffer pos
+         val ({header, value, ...}, pos) = Parser.header buffer pos
          val () =
            thatEq string
              { expect = Headers.show Headers.Accept_Language
@@ -98,7 +98,7 @@ val () =
              }
          val () = thatEq string
            {expect = "en-US,en;q=0.5", actual = Span.toString buffer value}
-         val ({header, value}, pos) = Parser.header buffer pos
+         val ({header, value, ...}, pos) = Parser.header buffer pos
          val () =
            thatEq string
              { expect = Headers.show Headers.Accept_Encoding
@@ -106,7 +106,7 @@ val () =
              }
          val () = thatEq string
            {expect = "gzip, deflate, br", actual = Span.toString buffer value}
-         val ({header, value}, pos) = Parser.header buffer pos
+         val ({header, value, ...}, pos) = Parser.header buffer pos
          val () =
            thatEq string
              { expect = Headers.show Headers.Connection
@@ -114,7 +114,7 @@ val () =
              }
          val () = thatEq string
            {expect = "keep-alive", actual = Span.toString buffer value}
-         val ({header, value}, pos) = Parser.header buffer pos
+         val ({header, value, ...}, pos) = Parser.header buffer pos
          val () =
            thatEq string
              { expect = Headers.show Headers.If_None_Match
@@ -140,7 +140,7 @@ val () =
          val buffer = Word8Array.array (String.size test, 0w0)
          val () = Byte.packString (buffer, 0, Substring.full test)
          val pos = 0
-         val ({header, value}, pos) = Parser.header buffer pos
+         val ({header, value, ...}, pos) = Parser.header buffer pos
          val () =
            thatEq string
              { expect = Headers.show Headers.Content_Type
@@ -148,7 +148,7 @@ val () =
              }
          val () = thatEq string
            {expect = "application/json", actual = Span.toString buffer value}
-         val ({header, value}, pos) = Parser.header buffer pos
+         val ({header, value, ...}, pos) = Parser.header buffer pos
          val () =
            thatEq string
              {expect = Headers.show Headers.Other, actual = Headers.show header}
@@ -156,7 +156,7 @@ val () =
            { expect = "value-with-lots-of-leading-space"
            , actual = Span.toString buffer value
            }
-         val ({header, value}, pos) = Parser.header buffer pos
+         val ({header, value, ...}, pos) = Parser.header buffer pos
          val () =
            thatEq string
              {expect = Headers.show Headers.Other, actual = Headers.show header}
@@ -164,7 +164,7 @@ val () =
            { expect = "value-with-trailing-space"
            , actual = Span.toString buffer value
            }
-         val ({header, value}, pos) = Parser.header buffer pos
+         val ({header, value, ...}, pos) = Parser.header buffer pos
          val () =
            thatEq string
              {expect = Headers.show Headers.Other, actual = Headers.show header}

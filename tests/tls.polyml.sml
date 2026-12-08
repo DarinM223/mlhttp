@@ -81,7 +81,7 @@ val serverThread = Thread.Thread.fork
          val ssl = Tls.accept (serverContext, socket)
          val state = TlsServer.init ssl
          fun handler (_: TlsServer.request) writer =
-           ( TlsServer.setHeader writer "Content-Type" "text/plain"
+           ( TlsServer.setHeader writer Headers.Content_Type "text/plain"
            ; TlsServer.writeResponse writer (Byte.stringToBytes "tls hello\n")
            )
          val () = TlsServer.handleConnection state handler
